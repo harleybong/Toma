@@ -10,6 +10,7 @@ concurrency:
 env:
   TAG: ${{ github.ref_name }}
   GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
 jobs:
   windows:
     runs-on: windows-latest
