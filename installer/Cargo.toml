@@ -1,0 +1,20 @@
+[package]
+name = "toma-installer"
+version = "1.5.1"
+edition = "2021"
+license = "MIT"
+description = "Instalador do Toma, grafite quente e âmbar, idêntico à prévia aprovada"
+
+[[bin]]
+name = "Toma-Instalador"
+path = "src/main.rs"
+
+[dependencies]
+toma-core = { path = "../crates/toma-core" }
+gpui = { version = "0.2", default-features = false, features = ["font-kit", "wayland", "x11"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+sha2 = "0.10"
+
+[build-dependencies]
+embed-resource = "3"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

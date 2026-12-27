@@ -1,0 +1,6 @@
+/target
+/dist
+*.zip
+ffmpeg.exe
+*.log
+.DS_Store

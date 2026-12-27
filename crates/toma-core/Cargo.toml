@@ -1,0 +1,12 @@
+[package]
+name = "toma-core"
+version = "1.5.1"
+edition = "2021"
+license = "MIT"
+description = "Núcleo testável do Toma, sem interface e sem hardware"
+
+[dependencies]
+nnnoiseless = { version = "0.5.2", default-features = false }
+
+[build-dependencies]
+cc = "1.2"
