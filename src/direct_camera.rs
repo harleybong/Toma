@@ -242,6 +242,10 @@ impl Drop for DirectCameraReceiver {
         // esperar a resposta: o celular lê o STOP antes do
         // fim da conexão e desliga a câmera dele.
         self.stop_stream();
+        // Fecha o socket junto: STOP sozinho depende de o
+        // celular ler a linha; o fim da conexão é a segunda
+        // garantia de que a câmera dele libera ao fechar.
+        self.drop_session();
         self.stop.store(true, Ordering::SeqCst);
         if let Some(join) = self.join.take() {
             let _ = join.join();
@@ -1155,9 +1159,19 @@ fn handle_client(
     let mut delivered_mbps = 0.0f64;
     let mut last_frame_at: Option<Instant> = None;
     let mut active_since = Instant::now();
+    let mut last_ping_at = Instant::now();
     let result = loop {
         if stop.load(Ordering::SeqCst) {
             break Ok((hello.name.clone(), "receptor desligado".to_string()));
+        }
+        // Batimento para o celular: sem PING por alguns
+        // segundos ele sabe que o Toma sumiu e libera a
+        // câmera sozinho, mesmo com socket meio aberto.
+        if last_ping_at.elapsed() >= Duration::from_secs(2) {
+            last_ping_at = Instant::now();
+            if !send_line(shared_writer, "PING\n") {
+                break Ok((hello.name.clone(), "celular fechou ao receber PING".to_string()));
+            }
         }
         if !idle && window_start.elapsed() >= Duration::from_secs(1) {
             // Janela normalizada pela duração real: a leitura
@@ -1512,6 +1526,13 @@ fn handle_client(
             Err(e) => break Ok((hello.name.clone(), format!("erro de leitura: {e}"))),
         }
     };
+    // Sessão encerrando por qualquer motivo, sem quadro,
+    // erro ou receptor desligado: STOP antes de fechar para
+    // o celular liberar a câmera em vez de seguir capturando
+    // e reconectando para o vazio.
+    if !idle {
+        send_line(shared_writer, "STOP\n");
+    }
     if let Some(decoder) = decoder.take() {
         decoder.shutdown();
     }
@@ -1971,6 +1992,35 @@ mod tests {
         // do celular ao fechar o Toma.
         drop(receiver);
         assert!(wait_line(&mut lines, "STOP"), "Drop mandou STOP");
+    }
+
+
+    #[test]
+    fn ping_de_batimento_e_fechar_manda_stop_e_fecha_socket() {
+        let receiver =
+            DirectCameraReceiver::start("127.0.0.1:0", "234567").expect("receptor de teste");
+        let mut stream = TcpStream::connect(receiver.local_addr()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(6)))
+            .unwrap();
+        let mut lines = BufReader::new(stream.try_clone().unwrap());
+        stream
+            .write_all(hello_line("234567", 320, 180, 30000, "Galaxy S25+").as_bytes())
+            .unwrap();
+        let mut reply = String::new();
+        lines.read_line(&mut reply).unwrap();
+        assert!(reply.starts_with("OK TOMA-CAM/1"), "{reply}");
+        // Batimento chega sem quadro nenhum: é ele que diz ao
+        // celular que o Toma ainda está aberto.
+        assert!(wait_line(&mut lines, "PING"), "celular recebeu PING");
+        // Fechar o receptor: STOP e fim da conexão, para a
+        // câmera do celular liberar sem depender de uma
+        // linha só.
+        drop(receiver);
+        assert!(wait_line(&mut lines, "STOP"), "fechar mandou STOP");
+        let mut rest = String::new();
+        let read = lines.read_line(&mut rest).unwrap_or(0);
+        assert_eq!(read, 0, "socket fechou depois do STOP: {rest:?}");
     }
 
     #[test]

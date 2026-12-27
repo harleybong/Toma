@@ -1627,6 +1627,7 @@ impl Toma {
                         // Instala ao fechar, nunca gravando:
                         // gravando, o instalador baixado fica
                         // para a próxima abertura conferir.
+                        app.shutdown_direct();
                         app.install_update_if_ready("fechando o Toma");
                         marcar_motivo_saida("sair pedido, encerrando pelo relógio lento");
                         cx.quit();
@@ -2502,6 +2503,18 @@ impl Toma {
         log_line("câmera direta desligada a pedido");
     }
 
+    /// Encerrar o Toma libera a câmera do celular na hora:
+    /// STOP, receptor derrubado e socket fechado, sem
+    /// depender do Drop da entidade no fim do processo.
+    fn shutdown_direct(&mut self) {
+        if let Some(receiver) = &self.direct_receiver {
+            receiver.stop_stream();
+        }
+        self.direct_receiver = None;
+        self.direct_seen = "stopped".to_string();
+        log_line("câmera direta encerrada com o Toma, STOP enviado ao celular");
+    }
+
     fn direct_status(&self) -> Option<direct_camera::DirectStatus> {
         self.direct_receiver.as_ref().map(|r| r.status())
     }
@@ -2557,6 +2570,12 @@ impl Toma {
                             *source = Some(slot);
                         }
                     }
+                }
+                if !(self.direct_selected || self.direct_pairing_open || self.direct_auto_accept) {
+                    // Celular conectou sem a câmera estar
+                    // pedida nesta abertura: STOP na hora,
+                    // nunca captura sem o Toma mostrando.
+                    receiver.stop_stream();
                 }
                 if self.direct_seen != "connected" {
                     let reconnected = self.direct_seen == "disconnected";
@@ -8616,12 +8635,19 @@ impl Render for Toma {
                 entity
                     .update(cx, |this, _| {
                         if this.close_to_tray && !this.quit_requested {
+                            // Bandeja não é desculpa para o
+                            // celular seguir capturando: fechar
+                            // a janela desliga a câmera dele.
+                            if this.recorder.state != RecorderState::Recording {
+                                this.set_camera_enabled(false);
+                            }
                             windows::esconder_janela();
                             log_line(
                                 "fechar pedido: janela escondida na bandeja, processo continua vivo",
                             );
                             false
                         } else {
+                            this.shutdown_direct();
                             this.install_update_if_ready("fechando o Toma");
                             marcar_motivo_saida(if this.quit_requested {
                                 "fechar a janela depois de sair pedido"

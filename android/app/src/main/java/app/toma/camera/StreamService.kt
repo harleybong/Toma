@@ -24,6 +24,7 @@ import android.hardware.camera2.params.SessionConfiguration
 import android.media.ImageReader
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -141,6 +142,9 @@ class StreamService : Service() {
     private var requestBuilder: CaptureRequest.Builder? = null
     private var previewReader: ImageReader? = null
     @Volatile private var encoder: MediaCodec? = null
+    @Volatile private var activeCodec: String = "H264"
+    @Volatile private var codecFallback: Boolean = false
+    @Volatile private var hevcFailed: Boolean = false
     private var encoderSurface: Surface? = null
     private var drainThread: Thread? = null
     @Volatile private var encoderRunning = false
@@ -321,6 +325,23 @@ class StreamService : Service() {
         stopSelf()
     }
 
+    /** Arrastar o app para fora dos recentes encerra tudo. */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        stopStreaming()
+        super.onTaskRemoved(rootIntent)
+    }
+
+    /**
+     * Conexão com o PC perdida por qualquer rota: câmera e
+     * encoder fecham na hora, sem carência capturando para o
+     * vazio. Reconectar reabre pelo caminho normal.
+     */
+    private fun onConnectionLost() {
+        stopCameraEncoder()
+        previewBitmap = null
+        releaseLocks()
+    }
+
     private fun settingsFrom(intent: Intent): CaptureSettings = CaptureSettings(
         lensKey = intent.getStringExtra(EXTRA_LENS_KEY),
         vertical = intent.getBooleanExtra(EXTRA_VERTICAL, false),
@@ -450,10 +471,9 @@ class StreamService : Service() {
         }
     }
 
-    private fun createEncoder(effective: CaptureSettings): MediaCodec {
-        val format = MediaFormat.createVideoFormat(
-            MediaFormat.MIMETYPE_VIDEO_AVC,
-            effective.encodedWidth, effective.encodedHeight
+    private fun encoderFormat(mime: String, effective: CaptureSettings): MediaFormat =
+        MediaFormat.createVideoFormat(
+            mime, effective.encodedWidth, effective.encodedHeight
         ).apply {
             setInteger(
                 MediaFormat.KEY_COLOR_FORMAT,
@@ -474,11 +494,72 @@ class StreamService : Service() {
                 setInteger(MediaFormat.KEY_LATENCY, 0)
             }
         }
-        // createEncoderByType escolhe o encoder de hardware do
-        // aparelho para H.264 quando ele existe.
-        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        return codec
+
+    /**
+     * Codec automático: H.265 só com encoder de hardware que
+     * configure de verdade no tamanho e ritmo pedidos, provado
+     * criando e configurando um encoder de teste. Qualquer
+     * falha cai para H.264 com aviso de fallback ao Toma.
+     */
+    private fun chooseCodec(effective: CaptureSettings): String {
+        if (hevcFailed) {
+            activeCodec = "H264"; codecFallback = true; return activeCodec
+        }
+        val mime = MediaFormat.MIMETYPE_VIDEO_HEVC
+        val hardware = try {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+                info.isEncoder && info.supportedTypes.any {
+                    it.equals(mime, ignoreCase = true)
+                } && (Build.VERSION.SDK_INT < 29 || info.isHardwareAccelerated)
+            }
+        } catch (_: Exception) { false }
+        if (!hardware) {
+            activeCodec = "H264"; codecFallback = true; return activeCodec
+        }
+        var probe: MediaCodec? = null
+        return try {
+            probe = MediaCodec.createEncoderByType(mime)
+            probe.configure(
+                encoderFormat(mime, effective), null, null,
+                MediaCodec.CONFIGURE_FLAG_ENCODE
+            )
+            activeCodec = "H265"; codecFallback = false; activeCodec
+        } catch (_: Exception) {
+            hevcFailed = true
+            activeCodec = "H264"; codecFallback = true; activeCodec
+        } finally {
+            try { probe?.release() } catch (_: Exception) {}
+        }
+    }
+
+    private fun createEncoder(effective: CaptureSettings): MediaCodec {
+        val mime = if (activeCodec == "H265") {
+            MediaFormat.MIMETYPE_VIDEO_HEVC
+        } else {
+            MediaFormat.MIMETYPE_VIDEO_AVC
+        }
+        try {
+            val codec = MediaCodec.createEncoderByType(mime)
+            codec.configure(
+                encoderFormat(mime, effective), null, null,
+                MediaCodec.CONFIGURE_FLAG_ENCODE
+            )
+            return codec
+        } catch (e: Exception) {
+            if (activeCodec != "H265") throw e
+            // HEVC passou na prova e falhou no uso: reserva
+            // H.264 na hora e marca fallback para o HELLO.
+            hevcFailed = true
+            activeCodec = "H264"; codecFallback = true
+            val codec = MediaCodec.createEncoderByType(
+                MediaFormat.MIMETYPE_VIDEO_AVC
+            )
+            codec.configure(
+                encoderFormat(MediaFormat.MIMETYPE_VIDEO_AVC, effective),
+                null, null, MediaCodec.CONFIGURE_FLAG_ENCODE
+            )
+            return codec
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -701,7 +782,8 @@ class StreamService : Service() {
                         val format = codec.outputFormat
                         val csd0 = format.getByteBuffer("csd-0")
                         val csd1 = format.getByteBuffer("csd-1")
-                        val parts = listOfNotNull(csd0, csd1).map { buffer ->
+                        val csd2 = format.getByteBuffer("csd-2")
+                        val parts = listOfNotNull(csd0, csd1, csd2).map { buffer ->
                             val bytes = ByteArray(buffer.remaining())
                             buffer.get(bytes)
                             ensureAnnexB(bytes)
@@ -798,9 +880,15 @@ class StreamService : Service() {
                 i++
                 continue
             }
-            val nalType = bytes[i + startCode].toInt() and 0x1F
-            if (nalType == 7) return true
-            if (nalType == 5 || nalType == 1) return false
+            if (activeCodec == "H265") {
+                val nalType = (bytes[i + startCode].toInt() shr 1) and 0x3F
+                if (nalType == 32 || nalType == 33) return true
+                if (nalType <= 21) return false
+            } else {
+                val nalType = bytes[i + startCode].toInt() and 0x1F
+                if (nalType == 7) return true
+                if (nalType == 5 || nalType == 1) return false
+            }
             scanned++
             i += startCode + 1
         }
@@ -983,6 +1071,11 @@ class StreamService : Service() {
                     setState(
                         if (everConnected) State.RECONNECTING else State.CONNECTING
                     )
+                    // Sem socket, câmera não fica aberta
+                    // esperando: fecha já e só reabre com
+                    // conexão de volta. Vale também para o
+                    // pareamento inicial sem PC alcançável.
+                    if (everConnected) onConnectionLost()
                     connect()
                     everConnected = true
                     backoffMs = 500
@@ -1113,6 +1206,7 @@ class StreamService : Service() {
                 }
                 lastError = e.javaClass.simpleName + (e.message?.let { ": $it" } ?: "")
                 closeSocket()
+                onConnectionLost()
                 if (!streamingEnabled) {
                     // Socket fechou com a câmera desligada: fica
                     // ocioso esperando retomada manual.
@@ -1151,9 +1245,11 @@ class StreamService : Service() {
         try { fresh.sendBufferSize = 64 * 1024 } catch (_: Exception) {}
         fresh.connect(InetSocketAddress(host, port), 3000)
         val output = fresh.getOutputStream()
+        chooseCodec(effectiveSettings)
         val hello = Protocol.helloLine(
             code, effectiveSettings.displayWidth, effectiveSettings.displayHeight,
-            rotation, deviceName(), snapshotBitrateFixed, snapshotBitrateKbps
+            rotation, deviceName(), snapshotBitrateFixed, snapshotBitrateKbps,
+            activeCodec, codecFallback
         )
         output.write(hello.toByteArray(Charsets.UTF_8))
         output.flush()
@@ -1178,7 +1274,9 @@ class StreamService : Service() {
             immediateReconnect = true
             throw java.io.IOException("ajuste mudou durante a conexão")
         }
-        fresh.soTimeout = 0
+        // Prazo de leitura do controle: com o PING do Toma a
+        // cada 2 s, 6 s sem linha é PC sumido.
+        fresh.soTimeout = 6000
         socket = fresh
         controlConnected = true
         if (settings.bitrateFixed != snapshotBitrateFixed ||
@@ -1197,10 +1295,20 @@ class StreamService : Service() {
 
     private fun startControlReader(current: Socket, reader: BufferedReader) {
         Thread({
+            var sawPing = false
             try {
                 while (running.get() && socket === current) {
-                    val line = reader.readLine() ?: break
+                    val line = try {
+                        reader.readLine()
+                    } catch (_: java.net.SocketTimeoutException) {
+                        // Sem linha no prazo: se o Toma já
+                        // mandava PING, ele sumiu e a câmera
+                        // fecha já. PC antigo sem PING não
+                        // derruba a sessão por este caminho.
+                        if (sawPing) break else continue
+                    } ?: break
                     when {
+                        line.trim() == "PING" -> sawPing = true
                         line.startsWith("RATE ") ->
                             Protocol.parseRateLevel(line)?.let { applyRateLevel(it) }
                         line.trim() == "STOP" -> onPcStop()
@@ -1209,6 +1317,7 @@ class StreamService : Service() {
                 }
             } catch (_: Exception) {
             } finally {
+                if (socket === current && streamingEnabled) onConnectionLost()
                 if (socket === current) {
                     closeSocket()
                     if (running.get() && !streamingEnabled) {
@@ -1275,7 +1384,8 @@ class StreamService : Service() {
             Protocol.helloControl(
                 effectiveSettings.displayWidth,
                 effectiveSettings.displayHeight, rotation,
-                settings.bitrateFixed, currentBitrateKbps()
+                settings.bitrateFixed, currentBitrateKbps(),
+                activeCodec, codecFallback
             )
         )
         holdFrames = false
@@ -1298,7 +1408,10 @@ class StreamService : Service() {
                 if (started > 0 && SystemClock.elapsedRealtime() - started > 2500) {
                     // Escrita travada: fecha e reconecta em vez de
                     // segurar quadro velho para sempre.
-                    if (socket === current) closeSocket()
+                    if (socket === current) {
+                        closeSocket()
+                        onConnectionLost()
+                    }
                     wakeSender()
                     break
                 }
@@ -1546,7 +1659,7 @@ class StreamService : Service() {
             demoteFromForeground()
             stopCameraEncoder()
             previewBitmap = null
-            releaseWifiLock()
+            releaseLocks()
             publishState()
         }
     }
@@ -1557,7 +1670,7 @@ class StreamService : Service() {
                 val power = getSystemService(PowerManager::class.java)
                 wakeLock = power.newWakeLock(
                     PowerManager.PARTIAL_WAKE_LOCK, "toma-camera:transmissao"
-                ).apply { acquire(4 * 60 * 60 * 1000L) }
+                ).apply { acquire(30 * 60 * 1000L) }
             }
         } catch (_: Exception) {
         }
@@ -1694,7 +1807,7 @@ class StreamService : Service() {
         // órfã, longo o bastante para blip de Wi-Fi, troca de
         // lente e reinício rápido do PC não piscarem nem
         // perderem a câmera while-in-use.
-        private const val RECONNECT_GRACE_MS = 15_000L
+        private const val RECONNECT_GRACE_MS = 8_000L
         // Fora de primeiro plano, reconexão e espera pelo
         // START do PC duram no máximo isto. Depois o serviço
         // encerra limpo: segundo plano invisível para sempre

@@ -95,21 +95,26 @@ object Protocol {
     fun helloLine(
         code: String, displayWidth: Int, displayHeight: Int,
         rotation: Int, name: String,
-        bitrateFixed: Boolean, bitrateKbps: Int
+        bitrateFixed: Boolean, bitrateKbps: Int,
+        codec: String = "H264", codecFallback: Boolean = false
     ): String {
         val clean = name.replace(Regex("[\\r\\n]+"), " ").trim().take(64)
             .ifEmpty { "Celular" }
+        val fallback = if (codecFallback) " codecFallback=hevc" else ""
         return "TOMA-CAM/2 $code $displayWidth $displayHeight ${FPS * 1000} " +
-            "H264 $rotation ${bitrateFields(bitrateFixed, bitrateKbps)} $clean\n"
+            "$codec $rotation ${bitrateFields(bitrateFixed, bitrateKbps)}$fallback $clean\n"
     }
 
     /** Payload do quadro de controle ao religar na mesma conexão. */
     fun helloControl(
         displayWidth: Int, displayHeight: Int, rotation: Int,
-        bitrateFixed: Boolean, bitrateKbps: Int
+        bitrateFixed: Boolean, bitrateKbps: Int,
+        codec: String = "H264", codecFallback: Boolean = false
     ): String =
         "HELLO $displayWidth $displayHeight $rotation " +
-            bitrateFields(bitrateFixed, bitrateKbps)
+            bitrateFields(bitrateFixed, bitrateKbps) +
+            " codec=$codec" +
+            if (codecFallback) " codecFallback=hevc" else ""
 
     /** Payload do quadro de controle ao parar por ordem do PC. */
     const val IDLE_CONTROL = "IDLE"
@@ -314,7 +319,8 @@ object CameraLenses {
             val physicals = physicalIds(logical)
                 .mapNotNull { pid -> chars(pid)?.let { pid to it } }
                 .filter { !depthOnly(it.second) }
-            if (physicals.isNotEmpty()) {
+            if (physicals.isNotEmpty() &&
+                facing != CameraCharacteristics.LENS_FACING_FRONT) {
                 val logicalFocal = logical.get(
                     CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS
                 )?.firstOrNull()
@@ -374,7 +380,13 @@ object CameraLenses {
             LensKind.MAIN to 0, LensKind.ULTRAWIDE to 1, LensKind.TELE to 2,
             LensKind.BACK to 3, LensKind.EXTERNAL to 4, LensKind.FRONT to 5
         )
-        return options.sortedWith(
+        var frontSeen = false
+        val deduped = options.filter {
+            if (it.kind != LensKind.FRONT) true
+            else if (frontSeen) false
+            else { frontSeen = true; true }
+        }
+        return deduped.sortedWith(
             compareBy({ order[it.kind] ?: 9 }, { it.focalMm ?: Float.MAX_VALUE })
         )
     }

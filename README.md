@@ -4,7 +4,7 @@
 
 Gravador de vídeo e áudio para Windows, feito em Rust com interface GPUI. O nome vem de tomada de cinema: cada gravação é uma tomada, com vídeo e som em faixas separadas para editar depois sem perder nada.
 
-Versão atual: **1.5.2**
+Versão atual: **1.5.3**
 
 ![Tela de gravação do Toma](https://github.com/harleybong/toma/releases/latest/download/toma-gravar.png)
 
@@ -48,10 +48,10 @@ Se você usa o NVIDIA Broadcast, o Toma detecta os dispositivos virtuais oficiai
 
 ## Como baixar
 
-Na página de releases deste repositório, baixe a versão 1.5.2:
+Na página de releases deste repositório, baixe a versão 1.5.3:
 
-- `Toma-1.5.2.zip`: pacote completo, com o instalador, o aplicativo e o FFmpeg. Extraia o zip inteiro numa pasta e abra o `Toma-Instalador.exe`.
-- `Toma-1.5.2-instalador.exe`: o instalador sozinho. Ele procura o `Toma.exe` e o `ffmpeg.exe` ao lado dele, então para a maioria das pessoas o zip completo é o caminho certo.
+- `Toma-1.5.3.zip`: pacote completo, com o instalador, o aplicativo e o FFmpeg. Extraia o zip inteiro numa pasta e abra o `Toma-Instalador.exe`.
+- `Toma-1.5.3-instalador.exe`: o instalador sozinho. Ele procura o `Toma.exe` e o `ffmpeg.exe` ao lado dele, então para a maioria das pessoas o zip completo é o caminho certo.
 
 ![Instalador do Toma](https://github.com/harleybong/toma/releases/latest/download/toma-instalador.png)
 
