@@ -36,9 +36,53 @@ pub fn preparar_gpui_windows() {
     std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1");
 }
 
+/// Último reesconder da vigia, em milissegundos desde a
+/// abertura do processo, para o log não virar enxurrada se
+/// esconder falhar e a vigia tentar a cada 100 ms.
+static ULTIMO_REESCONDER_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static ABERTURA: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn ms_desde_abertura() -> u64 {
+    ABERTURA
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+/// Log da janela sem depender do log do app: mesmo arquivo,
+/// Vídeos/Toma/toma.log, com reserva ao lado do executável.
+/// Nunca recebe código de pareamento nem dado da sessão.
+pub fn log_janela(mensagem: &str) {
+    let dir = std::env::var_os("USERPROFILE")
+        .map(|home| std::path::PathBuf::from(home).join("Videos").join("Toma"))
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.to_path_buf()))
+        });
+    let Some(dir) = dir else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("toma.log"))
+    {
+        use std::io::Write;
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(file, "[{secs}] {mensagem}");
+    }
+}
+
 #[cfg(windows)]
 mod imp {
-    use super::{JANELA, TRAZER_PARA_FRENTE, VISIBILIDADE_DESEJADA};
+    use super::{
+        log_janela, ms_desde_abertura, JANELA, TRAZER_PARA_FRENTE, ULTIMO_REESCONDER_MS,
+        VISIBILIDADE_DESEJADA,
+    };
     use std::sync::atomic::Ordering;
 
     type Hwnd = isize;
@@ -58,12 +102,18 @@ mod imp {
         fn EnumWindows(cb: extern "system" fn(Hwnd, isize) -> i32, param: isize) -> i32;
         fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
         fn GetCurrentProcessId() -> u32;
+        fn IsWindow(hwnd: Hwnd) -> i32;
         fn IsWindowVisible(hwnd: Hwnd) -> i32;
         fn IsIconic(hwnd: Hwnd) -> i32;
         fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
         fn SetForegroundWindow(hwnd: Hwnd) -> i32;
-        fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
+        fn GetForegroundWindow() -> Hwnd;
+        fn GetWindowTextW(hwnd: Hwnd, text: *mut u16, max: i32) -> i32;
         fn DwmSetWindowAttribute(hwnd: Hwnd, attr: u32, value: *const i32, size: u32) -> i32;
+        fn SetConsoleCtrlHandler(
+            handler: extern "system" fn(u32) -> i32,
+            add: i32,
+        ) -> i32;
         fn ShellExecuteW(
             hwnd: Hwnd,
             op: *const u16,
@@ -86,18 +136,41 @@ mod imp {
             let mutex_name = wide("Local\\TomaInstanciaUnica");
             let mutex = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
             if mutex == 0 {
+                log_janela(
+                    "instância única: mutex não foi criado, seguindo como primeira instância",
+                );
                 return true;
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
+                // A primeira pode ainda estar entre criar o
+                // mutex e criar o evento: tenta por 1 s antes
+                // de desistir, senão a segunda abertura some
+                // calada e a janela escondida na bandeja nunca
+                // volta, parecendo que o Toma fechou.
                 let event_name = wide("Local\\TomaTrazerParaFrente");
-                let event = OpenEventW(0x0002, 0, event_name.as_ptr());
-                if event != 0 {
-                    SetEvent(event);
+                for _ in 0..20 {
+                    let event = OpenEventW(0x0002, 0, event_name.as_ptr());
+                    if event != 0 {
+                        SetEvent(event);
+                        log_janela(
+                            "segunda instância: sinalizei a primeira para trazer a janela e vou encerrar esta",
+                        );
+                        return false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                 }
+                log_janela(
+                    "segunda instância: evento da primeira não apareceu em 1 s, encerrando esta sem sinalizar",
+                );
                 return false;
             }
             let event_name = wide("Local\\TomaTrazerParaFrente");
             let event = CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr());
+            if event == 0 {
+                log_janela(
+                    "instância única: evento de trazer para frente não foi criado, segunda abertura não vai sinalizar",
+                );
+            }
             if event != 0 {
                 std::thread::Builder::new()
                     .name("toma-instancia".to_string())
@@ -114,11 +187,26 @@ mod imp {
         }
     }
 
+    /// A janela principal é a do processo com título exato
+    /// Toma. Título qualquer pegava o seletor de pasta, a
+    /// janela da bandeja ou outra janela auxiliar do mesmo
+    /// processo se a primeira chamada caísse com uma delas
+    /// aberta, e o HWND errado ficava guardado para sempre:
+    /// esconder, mostrar e a vigia passavam a agir na janela
+    /// errada e a principal sumia ou não voltava.
+    fn titulo_e_toma(hwnd: Hwnd) -> bool {
+        unsafe {
+            let mut buffer = [0u16; 16];
+            let len = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
+            len == 4 && String::from_utf16_lossy(&buffer[..4]) == "Toma"
+        }
+    }
+
     extern "system" fn achar_janela(hwnd: Hwnd, _param: isize) -> i32 {
         unsafe {
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid == GetCurrentProcessId() && GetWindowTextLengthW(hwnd) > 0 {
+            if pid == GetCurrentProcessId() && titulo_e_toma(hwnd) {
                 JANELA.store(hwnd, Ordering::SeqCst);
                 return 0;
             }
@@ -128,9 +216,13 @@ mod imp {
 
     fn janela() -> Hwnd {
         let cached = JANELA.load(Ordering::SeqCst);
-        if cached != 0 {
+        // HWND guardado só vale se a janela ainda existe e
+        // continua sendo a principal: janela destruída pode
+        // ter o número reusado por outra janela do sistema.
+        if cached != 0 && unsafe { IsWindow(cached) } != 0 && titulo_e_toma(cached) {
             return cached;
         }
+        JANELA.store(0, Ordering::SeqCst);
         unsafe {
             EnumWindows(achar_janela, 0);
         }
@@ -138,7 +230,8 @@ mod imp {
     }
 
     /// Esconde para a bandeja sem moldura: some da barra de
-    /// tarefas, sem sombra e sem capturar clique.
+    /// tarefas, sem sombra e sem capturar clique. Processo
+    /// continua vivo, é só a janela que some.
     pub fn esconder_janela() {
         super::definir_visibilidade_desejada(false);
         let hwnd = janela();
@@ -148,6 +241,8 @@ mod imp {
                 DwmSetWindowAttribute(hwnd, 2, &desligar, 4);
                 ShowWindow(hwnd, SW_HIDE);
             }
+        } else {
+            log_janela("esconder para a bandeja: janela principal não encontrada");
         }
     }
 
@@ -165,17 +260,76 @@ mod imp {
                 }
                 SetForegroundWindow(hwnd);
             }
+        } else {
+            log_janela("mostrar a janela: janela principal não encontrada");
         }
     }
 
-    /// Vigia do relógio lento: janela escondida de propósito que
-    /// reapareceu sozinha volta a esconder na hora.
+    /// Vigia do relógio lento: janela escondida de propósito
+    /// que reapareceu sozinha, mudança de tela ou de sessão,
+    /// volta a esconder. Duas exceções que eram o Toma
+    /// sumindo sozinho: janela minimizada nunca é escondida
+    /// pela vigia, minimizar é pedido da pessoa e janela
+    /// minimizada continua visível para o Windows, então a
+    /// vigia antiga escondia a minimizada e ela sumia da
+    /// barra de tarefas parecendo fechada; e janela que
+    /// voltou em primeiro plano foi a pessoa que trouxe, pela
+    /// barra de tarefas ou Alt+Tab, então a visibilidade
+    /// desejada acompanha em vez de brigar com ela.
     pub fn vigia_visibilidade() {
-        if !VISIBILIDADE_DESEJADA.load(Ordering::SeqCst) {
-            let hwnd = janela();
-            if hwnd != 0 && unsafe { IsWindowVisible(hwnd) } != 0 {
-                esconder_janela();
+        if VISIBILIDADE_DESEJADA.load(Ordering::SeqCst) {
+            return;
+        }
+        let hwnd = janela();
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                return;
             }
+            if GetForegroundWindow() == hwnd {
+                super::definir_visibilidade_desejada(true);
+                log_janela(
+                    "vigia: janela voltou em primeiro plano, visibilidade desejada agora é visível",
+                );
+                return;
+            }
+        }
+        let agora = ms_desde_abertura();
+        let ultimo = ULTIMO_REESCONDER_MS.load(Ordering::SeqCst);
+        if agora.saturating_sub(ultimo) >= 5_000 {
+            ULTIMO_REESCONDER_MS.store(agora, Ordering::SeqCst);
+            log_janela("vigia: janela escondida reapareceu sem pedido, escondendo de novo");
+        }
+        esconder_janela();
+    }
+
+    extern "system" fn ao_receber_sinal(tipo: u32) -> i32 {
+        // Só registra e devolve falso: quem encerra é o
+        // comportamento padrão do Windows, mas nunca calado.
+        let nome = match tipo {
+            0 => "Ctrl+C",
+            1 => "Ctrl+Break",
+            2 => "fechar o console",
+            5 => "logoff",
+            6 => "desligar o Windows",
+            _ => "sinal do sistema",
+        };
+        log_janela(&format!(
+            "saída: sinal recebido ({nome}, código {tipo}), o Windows vai encerrar o Toma"
+        ));
+        0
+    }
+
+    /// Registra sinal do sistema no log de saída. App de
+    /// janela sem console pode não receber Ctrl+C, mas
+    /// logoff e desligamento passam por aqui quando há
+    /// console associado; o resto dos caminhos de saída tem
+    /// log próprio no app.
+    pub fn instalar_log_de_sinal() {
+        unsafe {
+            SetConsoleCtrlHandler(ao_receber_sinal, 1);
         }
     }
 
@@ -298,9 +452,11 @@ mod imp {
 #[cfg(windows)]
 pub use imp::{
     abrir_no_sistema, autostart_ligado, definir_autostart, escolher_pasta, esconder_janela,
-    instancia_unica, mostrar_janela, vigia_visibilidade,
+    instalar_log_de_sinal, instancia_unica, mostrar_janela, vigia_visibilidade,
 };
 
+#[cfg(not(windows))]
+pub fn instalar_log_de_sinal() {}
 #[cfg(not(windows))]
 pub fn instancia_unica() -> bool {
     true

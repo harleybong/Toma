@@ -62,6 +62,20 @@ import java.util.concurrent.atomic.AtomicLong
  * parar e religar a câmera com STOP e START na mesma conexão,
  * sem reparear. Trocar lente, formato ou resolução reinicia
  * encoder e sessão e reconecta com o mesmo código.
+ *
+ * A notificação acompanha a conexão, sem órfã: transmitindo,
+ * conectando ou reconectando dentro da carência curta, o
+ * serviço fica em primeiro plano com texto honesto de cada
+ * estado. Reconexão prolongada, STOP do PC, recusa e parada
+ * pelo celular saem de primeiro plano e cancelam a
+ * notificação. Sem primeiro plano a câmera não fica aberta
+ * (permissão while-in-use do Android 14): a reconexão segue
+ * só pelo socket, por tempo limitado, e ao reconectar o
+ * serviço tenta voltar a primeiro plano com a notificação.
+ * Com o app em segundo plano o Android 14 pode recusar essa
+ * volta para o tipo câmera; nesse caso nada de câmera sem
+ * notificação: tenta de novo até o limite, e abrir o app
+ * dentro dele retoma na tentativa seguinte.
  */
 class StreamService : Service() {
 
@@ -95,6 +109,18 @@ class StreamService : Service() {
     private val stateLock = Object()
     private val writeLock = Object()
     private val sessionLock = Object()
+
+    // Ciclo de vida da notificação: primeiro plano só com
+    // conexão viva ou carência curta de reconexão.
+    private enum class NotifKind { CONNECTING, STREAMING, RECONNECTING }
+    private val foregroundLock = Object()
+    @Volatile private var foregroundActive = false
+    @Volatile private var notifKind: NotifKind? = null
+    @Volatile private var disconnectedSinceMs = 0L
+    @Volatile private var demotedSinceMs = 0L
+    @Volatile private var stoppedByPcSinceMs = 0L
+    @Volatile private var demotionGeneration = 0
+    @Volatile private var demotionRunnable: Runnable? = null
 
     @Volatile private var socket: Socket? = null
     private var senderThread: Thread? = null
@@ -141,7 +167,9 @@ class StreamService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action != null && intent.action != ACTION_STOP && !running.get()) {
-            // Ação solta sem transmissão não cria serviço zumbi.
+            // Ação solta sem transmissão não cria serviço zumbi
+            // nem deixa notificação órfã para trás.
+            cancelNotification()
             stopSelf()
             return START_NOT_STICKY
         }
@@ -172,18 +200,37 @@ class StreamService : Service() {
             ACTION_RESUME -> {
                 // Retomada manual depois que o socket fechou com a
                 // câmera desligada pelo PC: reconecta e religa.
+                // Primeiro plano antes da câmera, sempre: sem
+                // notificação não há câmera aberta.
                 if (running.get() && !streamingEnabled) {
+                    if (!promoteToForeground(NotifKind.CONNECTING)) {
+                        lastError = getString(R.string.error_open_app_to_resume)
+                        publishState()
+                        return START_STICKY
+                    }
+                    stoppedByPcSinceMs = 0
+                    demotedSinceMs = 0
                     streamingEnabled = true
                     resolveSettings()
                     acquireLocks()
                     startCameraEncoder()
-                    setState(State.CONNECTING)
+                    setState(
+                        if (socket != null) State.STREAMING else State.CONNECTING
+                    )
                     wakeSender()
                 }
                 return START_STICKY
             }
         }
-        val newHost = intent?.getStringExtra(EXTRA_HOST) ?: return START_NOT_STICKY
+        // Reinício sticky sem intent ou intent sem pareamento:
+        // sem sessão viva, encerra sem notificação órfã.
+        val newHost = intent?.getStringExtra(EXTRA_HOST) ?: run {
+            if (!running.get()) {
+                cancelNotification()
+                stopSelf()
+            }
+            return START_NOT_STICKY
+        }
         val newCode = intent.getStringExtra(EXTRA_CODE) ?: return START_NOT_STICKY
         val newPairing = newHost != host || newCode != code || !running.get()
         host = newHost
@@ -197,7 +244,21 @@ class StreamService : Service() {
             resetFixedWarning()
         }
 
-        startForegroundWithNotification()
+        // Pareamento novo zera os relógios de carência e de
+        // segundo plano: a tentativa começa do zero.
+        disconnectedSinceMs = 0
+        demotedSinceMs = 0
+        stoppedByPcSinceMs = 0
+        demotionGeneration++
+        cancelDemotionTimer()
+        if (!promoteToForeground(NotifKind.CONNECTING)) {
+            // Sem primeiro plano não há câmera honesta no
+            // Android 14: encerra limpo em vez de transmitir
+            // sem notificação ou ficar com notificação órfã.
+            lastError = getString(R.string.error_open_app_to_resume)
+            stopStreaming()
+            return START_NOT_STICKY
+        }
         acquireLocks()
         val wasRunning = running.getAndSet(true)
         streamingEnabled = true
@@ -221,6 +282,8 @@ class StreamService : Service() {
     }
 
     override fun onDestroy() {
+        demotionGeneration++
+        cancelDemotionTimer()
         running.set(false)
         streamingEnabled = false
         closeSocket()
@@ -228,15 +291,23 @@ class StreamService : Service() {
         stopCameraEncoder()
         senderThread?.interrupt()
         releaseLocks()
+        // Destruir o serviço sempre limpa a notificação, mesmo
+        // se ele já tinha saído de primeiro plano.
+        demoteFromForeground(forceCancel = true)
         previewExecutor.shutdownNow()
         controlExecutor.shutdownNow()
+        // REFUSED fica visível na tela depois do stopSelf: o
+        // onDestroy não pode apagar a recusa virando IDLE.
+        if (state != State.REFUSED) setState(State.IDLE)
         cameraThread.quitSafely()
-        setState(State.IDLE)
         super.onDestroy()
     }
 
+    /** Parada pelo celular (tela ou ação da notificação): limpa tudo. */
     private fun stopStreaming() {
         resetFixedWarning()
+        demotionGeneration++
+        cancelDemotionTimer()
         running.set(false)
         streamingEnabled = false
         controlConnected = false
@@ -244,8 +315,9 @@ class StreamService : Service() {
         wakeSender()
         stopCameraEncoder()
         previewBitmap = null
+        releaseLocks()
         setState(State.IDLE)
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        demoteFromForeground(forceCancel = true)
         stopSelf()
     }
 
@@ -341,7 +413,12 @@ class StreamService : Service() {
 
     private fun startCameraEncoder() {
         synchronized(sessionLock) {
-            if (!streamingEnabled || encoderRunning) return
+            // Câmera só em primeiro plano, com notificação: fora
+            // dele o Android 14 corta o acesso while-in-use de
+            // qualquer jeito, e câmera sem notificação é o que
+            // este ciclo de vida existe para impedir. Quem volta
+            // a primeiro plano chama aqui de novo.
+            if (!streamingEnabled || encoderRunning || !foregroundActive) return
             val currentLens = lens ?: run {
                 resolveSettings()
                 lens
@@ -877,8 +954,15 @@ class StreamService : Service() {
             try {
                 if (!streamingEnabled && socket == null) {
                     // Desligado pelo PC e socket fechado: ocioso,
-                    // sem câmera e sem reconectar em loop. Só a
-                    // retomada manual ou novo pareamento acorda.
+                    // sem câmera, sem notificação e sem reconectar
+                    // em loop. Só a retomada manual ou novo
+                    // pareamento acorda, e só dentro do limite de
+                    // segundo plano: depois ele encerra limpo em
+                    // vez de virar serviço invisível para sempre.
+                    if (backgroundLimitExceeded(stoppedByPcSinceMs)) {
+                        stopStreaming()
+                        return
+                    }
                     setState(State.STOPPED_BY_PC)
                     synchronized(stateLock) {
                         if (running.get() && !streamingEnabled && socket == null) {
@@ -888,6 +972,14 @@ class StreamService : Service() {
                     continue
                 }
                 if (socket == null) {
+                    // Reconexão fora de primeiro plano tem limite:
+                    // passou dele, encerra limpo sem notificação
+                    // em vez de tentar invisível para sempre.
+                    if (backgroundLimitExceeded(demotedSinceMs)) {
+                        lastError = getString(R.string.error_connection_lost_timeout)
+                        stopStreaming()
+                        return
+                    }
                     setState(
                         if (everConnected) State.RECONNECTING else State.CONNECTING
                     )
@@ -898,6 +990,37 @@ class StreamService : Service() {
                     needKeyframe = true
                     auQueue.clear()
                     requestSyncFrame()
+                    if (streamingEnabled) {
+                        // Reconectou: a notificação volta junto,
+                        // antes da câmera. Promover sempre, mesmo
+                        // já em primeiro plano, serializa com o
+                        // rebaixamento da carência vencida: um dos
+                        // dois termina primeiro e o outro vê o
+                        // resultado, sem transmitir sem notificação.
+                        // O Android 14 pode recusar a volta do tipo
+                        // câmera com o app em segundo plano; aí a
+                        // câmera não abre, o socket fecha e a
+                        // tentativa repete até o limite. Abrir o
+                        // app dentro dele retoma na próxima.
+                        if (!promoteToForeground(NotifKind.STREAMING)) {
+                            lastError = getString(R.string.error_open_app_to_resume)
+                            closeSocket()
+                            setState(State.RECONNECTING)
+                            publishState()
+                            try {
+                                Thread.sleep(DEMOTED_RETRY_MS)
+                            } catch (_: InterruptedException) {
+                                return
+                            }
+                            continue
+                        }
+                        demotedSinceMs = 0
+                        disconnectedSinceMs = 0
+                        lastError = ""
+                        acquireLocks()
+                        startCameraEncoder()
+                    }
+                    if (streamingEnabled) lastError = ""
                     setState(
                         if (streamingEnabled) State.STREAMING else State.STOPPED_BY_PC
                     )
@@ -906,6 +1029,14 @@ class StreamService : Service() {
                 if (!streamingEnabled || holdFrames) {
                     // Conexão de controle aberta e ociosa, ou
                     // esperando o HELLO do START sair primeiro.
+                    // Desligado pelo PC fora de primeiro plano,
+                    // a espera pelo START também tem limite.
+                    if (!streamingEnabled &&
+                        backgroundLimitExceeded(stoppedByPcSinceMs)
+                    ) {
+                        stopStreaming()
+                        return
+                    }
                     synchronized(stateLock) { stateLock.wait(250) }
                     continue
                 }
@@ -967,11 +1098,16 @@ class StreamService : Service() {
             } catch (e: Exception) {
                 if (!running.get()) return
                 if (e is RefusedException) {
+                    // Recusado: câmera fecha, notificação some e
+                    // o serviço encerra. REFUSED fica na tela.
+                    running.set(false)
                     streamingEnabled = false
+                    closeSocket()
                     stopCameraEncoder()
                     previewBitmap = null
+                    releaseLocks()
                     setState(State.REFUSED)
-                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    demoteFromForeground(forceCancel = true)
                     stopSelf()
                     return
                 }
@@ -1077,6 +1213,11 @@ class StreamService : Service() {
                     closeSocket()
                     if (running.get() && !streamingEnabled) {
                         setState(State.STOPPED_BY_PC)
+                    } else if (running.get() && streamingEnabled) {
+                        // Conexão sumiu: a notificação já muda para
+                        // reconectando e a carência começa agora,
+                        // sem esperar o sender perceber.
+                        setState(State.RECONNECTING)
                     }
                     wakeSender()
                 }
@@ -1084,7 +1225,12 @@ class StreamService : Service() {
         }, "toma-cam-controle").apply { isDaemon = true; start() }
     }
 
-    /** STOP do PC: libera câmera e encoder, mantém o controle aberto. */
+    /**
+     * STOP do PC: libera câmera e encoder, mantém o controle
+     * aberto e a notificação some junto, saindo de primeiro
+     * plano. A espera pelo START segue em segundo plano, com
+     * limite, e o START tenta voltar a primeiro plano.
+     */
     private fun onPcStop() {
         if (!streamingEnabled) return
         streamingEnabled = false
@@ -1093,6 +1239,7 @@ class StreamService : Service() {
         stopCameraEncoder()
         previewBitmap = null
         releaseWifiLock()
+        releaseWakeLock()
         setState(State.STOPPED_BY_PC)
         sendControlFrame(Protocol.IDLE_CONTROL)
         wakeSender()
@@ -1102,6 +1249,21 @@ class StreamService : Service() {
     /** START do PC: religa na mesma conexão, HELLO antes dos AUs. */
     private fun onPcStart() {
         if (streamingEnabled || !running.get()) return
+        // Notificação de volta antes da câmera. Com o app em
+        // segundo plano o Android 14 pode recusar o tipo
+        // câmera: aí a câmera não religa sem notificação, o
+        // PC recebe IDLE e a tela diz para abrir o app. O
+        // relógio do limite de segundo plano segue correndo.
+        if (!promoteToForeground(NotifKind.CONNECTING)) {
+            lastError = getString(R.string.error_open_app_to_resume)
+            sendControlFrame(Protocol.IDLE_CONTROL)
+            setState(State.STOPPED_BY_PC)
+            publishState()
+            return
+        }
+        stoppedByPcSinceMs = 0
+        demotedSinceMs = 0
+        lastError = ""
         holdFrames = true
         resolveSettings()
         acquireLocks()
@@ -1206,7 +1368,7 @@ class StreamService : Service() {
 
     // ---- primeiro plano e travas --------------------------------
 
-    private fun startForegroundWithNotification() {
+    private fun buildNotification(kind: NotifKind): Notification {
         val manager = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
             CHANNEL_ID, getString(R.string.app_name), NotificationManager.IMPORTANCE_LOW
@@ -1222,18 +1384,170 @@ class StreamService : Service() {
             Intent(this, StreamService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
+        val (title, text) = when (kind) {
+            NotifKind.CONNECTING ->
+                R.string.notif_connecting_title to R.string.notif_connecting_text
+            NotifKind.STREAMING ->
+                R.string.notif_title to R.string.notif_text
+            NotifKind.RECONNECTING ->
+                R.string.notif_reconnecting_title to R.string.notif_reconnecting_text
+        }
+        return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(getString(R.string.notif_title))
-            .setContentText(getString(R.string.notif_text))
+            .setContentTitle(getString(title))
+            .setContentText(getString(text))
             .setContentIntent(openIntent)
             .addAction(0, getString(R.string.notif_stop), stopIntent)
             .setOngoing(true)
             .build()
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+    }
+
+    /**
+     * Entra em primeiro plano com a notificação do estado, ou
+     * só atualiza o texto se já estiver nele. Atualizar pelo
+     * NotificationManager evita revalidar o tipo câmera a cada
+     * troca de estado com o app em segundo plano.
+     *
+     * Falso quando o Android recusa a promoção, por exemplo
+     * tipo câmera while-in-use com o app em segundo plano no
+     * Android 14, ou permissão de câmera revogada. Quem chama
+     * não abre a câmera nesse caso e nenhuma notificação fica
+     * para trás.
+     */
+    private fun promoteToForeground(kind: NotifKind): Boolean {
+        synchronized(foregroundLock) {
+            if (foregroundActive) {
+                if (notifKind != kind) {
+                    try {
+                        getSystemService(NotificationManager::class.java)
+                            .notify(NOTIF_ID, buildNotification(kind))
+                    } catch (_: Exception) {
+                    }
+                    notifKind = kind
+                }
+                return true
+            }
+            return try {
+                val notification = buildNotification(kind)
+                if (Build.VERSION.SDK_INT >= 34) {
+                    startForeground(
+                        NOTIF_ID, notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                    )
+                } else {
+                    startForeground(NOTIF_ID, notification)
+                }
+                foregroundActive = true
+                notifKind = kind
+                true
+            } catch (_: Exception) {
+                foregroundActive = false
+                notifKind = null
+                cancelNotification()
+                false
+            }
+        }
+    }
+
+    /**
+     * Sai de primeiro plano removendo a notificação e ainda
+     * cancela pelo NotificationManager, para nenhum caminho
+     * deixar notificação órfã. Sem primeiro plano e sem
+     * forceCancel, é no-op barato para os estados repetidos.
+     */
+    private fun demoteFromForeground(forceCancel: Boolean = false) {
+        synchronized(foregroundLock) {
+            if (!foregroundActive && notifKind == null && !forceCancel) return
+            if (foregroundActive) {
+                try {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                } catch (_: Exception) {
+                }
+            }
+            foregroundActive = false
+            notifKind = null
+            cancelNotification()
+        }
+    }
+
+    private fun cancelNotification() {
+        try {
+            getSystemService(NotificationManager::class.java).cancel(NOTIF_ID)
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Relógio de segundo plano estourou? Zero é relógio desligado. */
+    private fun backgroundLimitExceeded(sinceMs: Long): Boolean =
+        sinceMs > 0 &&
+            SystemClock.elapsedRealtime() - sinceMs >= BACKGROUND_LIMIT_MS
+
+    private fun scheduleDemotionTimer() {
+        if (demotionRunnable != null) return
+        val generation = demotionGeneration
+        val elapsed = if (disconnectedSinceMs > 0) {
+            SystemClock.elapsedRealtime() - disconnectedSinceMs
         } else {
-            startForeground(NOTIF_ID, notification)
+            0L
+        }
+        val remaining = (RECONNECT_GRACE_MS - elapsed).coerceAtLeast(0L)
+        val runnable = Runnable { onDemotionTimer(generation) }
+        demotionRunnable = runnable
+        val handler = cameraHandler
+        if (handler == null) {
+            demotionRunnable = null
+            return
+        }
+        handler.postDelayed(runnable, remaining)
+    }
+
+    private fun cancelDemotionTimer() {
+        val runnable = demotionRunnable ?: return
+        demotionRunnable = null
+        try {
+            cameraHandler?.removeCallbacks(runnable)
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Carência de reconexão vencida sem conexão: sai de
+     * primeiro plano, a notificação some e a câmera fecha,
+     * porque fora de primeiro plano o Android não deixa a
+     * câmera aberta. A reconexão pelo socket continua em
+     * segundo plano até o limite, com wake lock segurado só
+     * para as tentativas não dormirem; wifi lock solta.
+     */
+    private fun onDemotionTimer(generation: Int) {
+        demotionRunnable = null
+        // A trava serializa com a promoção de quem acabou de
+        // reconectar: ou o rebaixamento termina primeiro e a
+        // promoção seguinte religa notificação e câmera, ou a
+        // reconexão já pôs socket e estado e aqui não mexe.
+        synchronized(foregroundLock) {
+            if (generation != demotionGeneration || !running.get() ||
+                !streamingEnabled || socket != null || !foregroundActive
+            ) {
+                return
+            }
+            if (state != State.CONNECTING && state != State.RECONNECTING) return
+            val elapsed = if (disconnectedSinceMs > 0) {
+                SystemClock.elapsedRealtime() - disconnectedSinceMs
+            } else {
+                RECONNECT_GRACE_MS
+            }
+            if (elapsed < RECONNECT_GRACE_MS) {
+                scheduleDemotionTimer()
+                return
+            }
+            if (demotedSinceMs == 0L) {
+                demotedSinceMs = SystemClock.elapsedRealtime()
+            }
+            demoteFromForeground()
+            stopCameraEncoder()
+            previewBitmap = null
+            releaseWifiLock()
+            publishState()
         }
     }
 
@@ -1269,17 +1583,79 @@ class StreamService : Service() {
         }
     }
 
-    private fun releaseLocks() {
+    private fun releaseWakeLock() {
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Exception) {
         }
+    }
+
+    private fun releaseLocks() {
+        releaseWakeLock()
         releaseWifiLock()
     }
 
+    /**
+     * Estado e notificação andam juntos aqui, num lugar só:
+     * STREAMING, CONNECTING e RECONNECTING em primeiro plano
+     * atualizam o texto; perder a conexão arma a carência que
+     * rebaixa e cancela; STOPPED_BY_PC, REFUSED e IDLE saem
+     * de primeiro plano e cancelam na hora. Voltar a primeiro
+     * plano é decisão de quem reconectou ou religou, nunca
+     * deste método, para não promover por acidente.
+     */
     private fun setState(newState: State) {
+        val previous = state
         state = newState
         if (newState != State.STREAMING) fps = 0
+        when (newState) {
+            State.CONNECTING, State.RECONNECTING -> {
+                if (foregroundActive) {
+                    promoteToForeground(
+                        if (newState == State.CONNECTING) {
+                            NotifKind.CONNECTING
+                        } else {
+                            NotifKind.RECONNECTING
+                        }
+                    )
+                }
+                if (socket == null && streamingEnabled) {
+                    if (disconnectedSinceMs == 0L) {
+                        disconnectedSinceMs = SystemClock.elapsedRealtime()
+                    }
+                    if (foregroundActive) scheduleDemotionTimer()
+                }
+            }
+            State.STREAMING -> {
+                disconnectedSinceMs = 0
+                demotedSinceMs = 0
+                stoppedByPcSinceMs = 0
+                demotionGeneration++
+                cancelDemotionTimer()
+                if (foregroundActive) promoteToForeground(NotifKind.STREAMING)
+            }
+            State.STOPPED_BY_PC -> {
+                if (previous != State.STOPPED_BY_PC || stoppedByPcSinceMs == 0L) {
+                    stoppedByPcSinceMs = SystemClock.elapsedRealtime()
+                }
+                disconnectedSinceMs = 0
+                if (previous != State.STOPPED_BY_PC) {
+                    demotionGeneration++
+                    cancelDemotionTimer()
+                }
+                demoteFromForeground()
+            }
+            State.REFUSED, State.IDLE -> {
+                disconnectedSinceMs = 0
+                demotedSinceMs = 0
+                stoppedByPcSinceMs = 0
+                if (previous != newState) {
+                    demotionGeneration++
+                    cancelDemotionTimer()
+                }
+                demoteFromForeground()
+            }
+        }
         publishState()
     }
 
@@ -1313,6 +1689,22 @@ class StreamService : Service() {
         const val EXTRA_BITRATE_KBPS = "bitrateKbps"
         private const val CHANNEL_ID = "toma-camera"
         private const val NOTIF_ID = 47821
+        // Sem conexão por este tempo, sai de primeiro plano e
+        // a notificação some. Curto o bastante para não virar
+        // órfã, longo o bastante para blip de Wi-Fi, troca de
+        // lente e reinício rápido do PC não piscarem nem
+        // perderem a câmera while-in-use.
+        private const val RECONNECT_GRACE_MS = 15_000L
+        // Fora de primeiro plano, reconexão e espera pelo
+        // START do PC duram no máximo isto. Depois o serviço
+        // encerra limpo: segundo plano invisível para sempre
+        // não é promessa que o Android deixe cumprir, e o
+        // sistema pode matar o processo antes do limite.
+        private const val BACKGROUND_LIMIT_MS = 10 * 60_000L
+        // Reconectou mas o Android recusou voltar a primeiro
+        // plano: espera isto entre tentativas, sem martelar o
+        // PC com hello a cada segundo.
+        private const val DEMOTED_RETRY_MS = 5_000L
 
         @Volatile var state: State = State.IDLE
         @Volatile var fps: Int = 0

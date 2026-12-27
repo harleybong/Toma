@@ -35,7 +35,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -89,6 +89,12 @@ struct Shared {
     clarity_amount_bits: AtomicU32,
     /// Modelo da clareza: 0 RNNoise Rust, 1 RNNoise original.
     clarity_model: AtomicU32,
+    /// Compensação de afinação na cópia de escuta do
+    /// Tank-G: semitons em bits de f32 e cents. Só vale no
+    /// slot 0; a interface nunca liga isto na voz e a faixa
+    /// gravada nunca passa por aqui.
+    pitch_semitones_bits: AtomicU32,
+    pitch_cents: AtomicI32,
     /// Afinador ligado nesta captura, só na do Tank-G e só
     /// com o painel aberto. Cópia mono das amostras para o
     /// anel abaixo; gravação, medidor e retorno não mudam.
@@ -165,6 +171,8 @@ impl Shared {
             clarity_enabled: AtomicBool::new(false),
             clarity_amount_bits: AtomicU32::new(toma_core::VOICE_CLARITY_DEFAULT_AMOUNT.to_bits()),
             clarity_model: AtomicU32::new(0),
+            pitch_semitones_bits: AtomicU32::new(0f32.to_bits()),
+            pitch_cents: AtomicI32::new(0),
             tuner_enabled: AtomicBool::new(false),
             tuner_ring: Mutex::new(VecDeque::new()),
             tuner_rate: AtomicU32::new(0),
@@ -471,6 +479,20 @@ impl LiveCapture {
         self.shared
             .clarity_enabled
             .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Compensação de afinação na cópia de escuta desta
+    /// captura. A interface só chama isto no Tank-G, com o
+    /// valor guardado; voz e Broadcast recebem zero. A
+    /// faixa gravada continua fiel, sem deslocamento.
+    pub fn set_pitch(&self, semitones: f32, cents: i32) {
+        self.shared.pitch_semitones_bits.store(
+            toma_core::clamp_pitch_semitones(semitones).to_bits(),
+            Ordering::Relaxed,
+        );
+        self.shared
+            .pitch_cents
+            .store(toma_core::clamp_pitch_cents(cents), Ordering::Relaxed);
     }
 
     /// Quantas descontinuidades de buffer foram detectadas e
@@ -1674,6 +1696,7 @@ mod win {
         open_path: Option<PathBuf>,
         writer_format: Option<FormatInfo>,
         clarity: Option<toma_core::VoiceClarity>,
+        pitch: Option<toma_core::PitchShifter>,
         noise_floor: f32,
         session_peak: f32,
         peak_linear: f32,
@@ -1686,6 +1709,7 @@ mod win {
                 open_path: None,
                 writer_format: None,
                 clarity: None,
+                pitch: None,
                 noise_floor: 0.0,
                 session_peak: 0.0,
                 peak_linear: 0.0,
@@ -2263,6 +2287,7 @@ mod win {
                     }
                     if !shared.monitor_enabled.load(Ordering::Relaxed) {
                         state.clarity = None;
+                        state.pitch = None;
                     }
                     if shared.monitor_enabled.load(Ordering::Relaxed) && !muted {
                         let slot = shared.monitor_slot.load(Ordering::Relaxed);
@@ -2291,6 +2316,34 @@ mod win {
                             dsp.process_stereo(&stereo, format.sample_rate)
                         } else {
                             state.clarity = None;
+                            stereo
+                        };
+                        // Compensação de afinação só na cópia
+                        // de escuta do Tank-G, antes da
+                        // conversão para a taxa da saída. A
+                        // escrita da faixa abaixo segue com os
+                        // bytes originais, fiel.
+                        let stereo = if slot == 0 {
+                            let semitones = f32::from_bits(
+                                shared.pitch_semitones_bits.load(Ordering::Relaxed),
+                            );
+                            let cents = shared.pitch_cents.load(Ordering::Relaxed);
+                            if toma_core::pitch_is_off(semitones, cents) {
+                                state.pitch = None;
+                                stereo
+                            } else {
+                                let dsp = state.pitch.get_or_insert_with(|| {
+                                    toma_core::PitchShifter::new(
+                                        semitones,
+                                        cents,
+                                        format.sample_rate,
+                                    )
+                                });
+                                dsp.set(semitones, cents, format.sample_rate);
+                                dsp.process_stereo(&stereo)
+                            }
+                        } else {
+                            state.pitch = None;
                             stereo
                         };
                         let converted = toma_core::monitor_resample_stereo(

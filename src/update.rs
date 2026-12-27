@@ -209,6 +209,17 @@ fn check_and_download(shared: &UpdateShared) -> Result<(), String> {
     let dir = std::env::temp_dir().join("Toma-update");
     std::fs::create_dir_all(&dir).map_err(|e| format!("criar a pasta de download: {e}"))?;
     let dest = dir.join(&release.installer_name);
+    // Instalador já baixado e conferido de uma abertura
+    // anterior, por exemplo fechou gravando e a instalação
+    // esperou: reaproveita sem baixar de novo, conferindo
+    // tamanho e MZ do mesmo jeito.
+    if installer_confere(&dest, release.installer_size) {
+        shared.set(UpdatePhase::Ready {
+            tag: release.tag,
+            path: dest,
+        });
+        return Ok(());
+    }
     shared.set(UpdatePhase::Downloading {
         tag: release.tag.clone(),
         percent: 0,
@@ -269,12 +280,7 @@ fn check_and_download(shared: &UpdateShared) -> Result<(), String> {
             release.installer_size
         ));
     }
-    let mut head = [0u8; 2];
-    let is_exe = std::fs::File::open(&dest)
-        .and_then(|mut f| f.read_exact(&mut head))
-        .map(|_| head == *b"MZ")
-        .unwrap_or(false);
-    if !is_exe {
+    if !installer_confere(&dest, release.installer_size) {
         let _ = std::fs::remove_file(&dest);
         return Err("o arquivo baixado não é o instalador do Toma".into());
     }
@@ -283,6 +289,20 @@ fn check_and_download(shared: &UpdateShared) -> Result<(), String> {
         path: dest,
     });
     Ok(())
+}
+
+/// Tamanho exato do asset e começo MZ de executável, a
+/// mesma conferência para download novo e reaproveitado.
+fn installer_confere(path: &PathBuf, expected_size: u64) -> bool {
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if size == 0 || (expected_size > 0 && size != expected_size) {
+        return false;
+    }
+    let mut head = [0u8; 2];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .map(|_| head == *b"MZ")
+        .unwrap_or(false)
 }
 
 fn parse_percent(text: &str) -> Option<u32> {
@@ -341,6 +361,20 @@ pub fn start(shared: Arc<UpdateShared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instalador_reaproveitado_confere_tamanho_e_mz() {
+        let dir = std::env::temp_dir().join(format!("toma-update-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("Toma-1.5.2-instalador.exe");
+        std::fs::write(&path, b"MZconteudo").unwrap();
+        assert!(installer_confere(&path, 10));
+        assert!(!installer_confere(&path, 11), "tamanho diferente não reaproveita");
+        std::fs::write(&path, b"ZZconteudo").unwrap();
+        assert!(!installer_confere(&path, 10), "sem MZ não é instalador");
+        assert!(!installer_confere(&dir.join("nada.exe"), 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn codigo_de_pacote_classifica_sem_chute() {

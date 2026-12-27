@@ -2,19 +2,29 @@
 //!
 //! Manda quadros para o receptor do Toma do mesmo jeito que
 //! o companheiro do celular: TOMA-CAM/2 H.264 por padrão,
-//! gerado pelo ffmpeg do sistema com padrão em movimento e
-//! ruído, para o bitrate ser realista e a escada adaptativa
-//! ter o que medir, e TOMA-CAM/1 JPEG com --jpeg, a
-//! reserva. Serve para provar recepção, prévia, contagem de
-//! únicos, adaptação de taxa e reconexão sem depender do
-//! celular nem da Câmera Virtual do Windows.
+//! H.265 com --codec hevc e H.264 com fallback anunciado
+//! com --codec-fallback=hevc, gerado pelo ffmpeg do sistema
+//! com padrão em movimento e ruído, para o bitrate ser
+//! realista e a escada adaptativa ter o que medir, e
+//! TOMA-CAM/1 JPEG com --jpeg, a reserva. Serve para provar
+//! recepção, prévia, contagem de únicos, adaptação de taxa
+//! e reconexão sem depender do celular nem da Câmera
+//! Virtual do Windows.
 //!
 //! Uso: toma-cam-sender <ip> <porta> <código> [segundos]
-//!      [throttle_kbps] [--jpeg] [--rotation=90]
+//!      [throttle_kbps] [--codec hevc|h264|jpeg]
+//!      [--codec-fallback=hevc] [--jpeg] [--rotation=90]
+//!      [--jitter-ms=55]
 //! Exemplo sem limite, sobe a 8 Mbps:
 //!   toma-cam-sender 127.0.0.1 47821 234567 20 0
+//! Exemplo H.265:
+//!   toma-cam-sender 127.0.0.1 47821 234567 20 0 --codec hevc
 //! Exemplo Wi-Fi fraco de 2,5 Mbps, desce a escada:
 //!   toma-cam-sender 127.0.0.1 47821 234567 20 2500
+//! Exemplo chegada irregular para o buffer de jitter, o
+//! carimbo segue a captura a 30 fps e a escrita atrasa de
+//! 0 ao teto dado, determinístico:
+//!   toma-cam-sender 127.0.0.1 47821 234567 20 0 --codec hevc --jitter-ms=55
 //!
 //! O throttle segura a escrita no teto de banda simulado,
 //! igual ao Wi-Fi que não acompanha: o receptor mede o fps
@@ -32,27 +42,74 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use toma_core::direct_camera::{
-    control_hello_payload, control_idle_payload, encode_header, h264_flags_for_au, hello_line,
-    hello_line_v2, AnnexBAuSplitter, DirectFrameHeader, FLAG_CONTROL, H264_RATE_KBPS,
-    RATE_LEVELS,
+    control_hello_payload_codec, control_idle_payload, encode_header, flags_for_au, hello_line,
+    hello_line_v2_codec, AnnexBAuSplitter, BitrateMode, DirectCodec, DirectFrameHeader,
+    FLAG_CONFIG, FLAG_CONTROL, FLAG_KEYFRAME, RATE_LEVELS, VIDEO_RATE_KBPS,
 };
 
 fn main() {
     let raw_args: Vec<String> = std::env::args().collect();
-    let jpeg = raw_args.iter().any(|a| a == "--jpeg");
-    let rotation: u16 = raw_args
-        .iter()
-        .find_map(|a| a.strip_prefix("--rotation="))
-        .and_then(|v| v.parse().ok())
-        .filter(|r| [0, 90, 180, 270].contains(r))
-        .unwrap_or(0);
-    let args: Vec<String> = raw_args
-        .into_iter()
-        .filter(|a| a != "--jpeg" && !a.starts_with("--rotation="))
-        .collect();
+    // --codec hevc, --codec=hevc, --hevc e --jpeg valem o
+    // mesmo; --codec-fallback=hevc anuncia a queda do HEVC
+    // para o H.264 na apresentação.
+    let mut codec = DirectCodec::H264;
+    let mut codec_fallback = false;
+    let mut rotation: u16 = 0;
+    let mut jitter_ms: u64 = 0;
+    let mut args: Vec<String> = Vec::new();
+    let mut iter = raw_args.into_iter().peekable();
+    if let Some(program) = iter.next() {
+        args.push(program);
+    }
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--jpeg" => codec = DirectCodec::Mjpeg,
+            "--hevc" | "--h265" => codec = DirectCodec::H265,
+            "--h264" => codec = DirectCodec::H264,
+            "--codec" => match iter.next().as_deref() {
+                Some("hevc" | "h265" | "H265" | "HEVC") => codec = DirectCodec::H265,
+                Some("h264" | "H264") => codec = DirectCodec::H264,
+                Some("jpeg" | "mjpeg" | "JPEG" | "MJPEG") => codec = DirectCodec::Mjpeg,
+                other => {
+                    eprintln!("codec desconhecido: {}", other.unwrap_or("(faltando)"));
+                    std::process::exit(2);
+                }
+            },
+            "--codec-fallback=hevc" | "--fallback-hevc" => codec_fallback = true,
+            _ if arg.starts_with("--codec=") => {
+                match arg.strip_prefix("--codec=").unwrap() {
+                    "hevc" | "h265" | "H265" | "HEVC" => codec = DirectCodec::H265,
+                    "h264" | "H264" => codec = DirectCodec::H264,
+                    "jpeg" | "mjpeg" | "JPEG" | "MJPEG" => codec = DirectCodec::Mjpeg,
+                    other => {
+                        eprintln!("codec desconhecido: {other}");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            _ if arg.starts_with("--jitter-ms=") => {
+                jitter_ms = arg
+                    .strip_prefix("--jitter-ms=")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+            }
+            _ if arg.starts_with("--rotation=") => {
+                rotation = arg
+                    .strip_prefix("--rotation=")
+                    .and_then(|v| v.parse().ok())
+                    .filter(|r| [0, 90, 180, 270].contains(r))
+                    .unwrap_or(0);
+            }
+            _ => args.push(arg),
+        }
+    }
+    if codec_fallback {
+        codec = DirectCodec::H264;
+    }
+    let jpeg = codec == DirectCodec::Mjpeg;
     if args.len() < 4 {
         eprintln!(
-            "uso: toma-cam-sender <ip> <porta> <código> [segundos] [throttle_kbps] [--jpeg] [--rotation=90]"
+            "uso: toma-cam-sender <ip> <porta> <código> [segundos] [throttle_kbps] [--codec hevc|h264|jpeg] [--codec-fallback=hevc] [--rotation=90] [--jitter-ms=55]"
         );
         std::process::exit(2);
     }
@@ -76,7 +133,17 @@ fn main() {
     let hello = if jpeg {
         hello_line(&code, 1280, 720, 15000, "Emissor de prova")
     } else {
-        hello_line_v2(&code, display_w, display_h, 30000, rotation, "Emissor de prova")
+        hello_line_v2_codec(
+            &code,
+            display_w,
+            display_h,
+            30000,
+            codec,
+            rotation,
+            BitrateMode::Adaptive,
+            codec_fallback,
+            "Emissor de prova",
+        )
     };
     stream
         .write_all(hello.as_bytes())
@@ -107,7 +174,7 @@ fn main() {
         let max_level = if jpeg {
             RATE_LEVELS.len() - 1
         } else {
-            H264_RATE_KBPS.len() - 1
+            VIDEO_RATE_KBPS.len() - 1
         };
         std::thread::spawn(move || loop {
             let mut line = String::new();
@@ -136,13 +203,22 @@ fn main() {
         });
     }
     println!(
-        "pareado {}, {seconds} s, banda simulada {throttle_kbps} kbps",
-        if jpeg { "JPEG v1" } else { "H.264 v2" }
+        "pareado {} v{}{}, {seconds} s, banda simulada {throttle_kbps} kbps",
+        codec.label(),
+        if jpeg { 1 } else { 2 },
+        if codec_fallback {
+            " com fallback do HEVC"
+        } else {
+            ""
+        }
     );
 
     let mut sender = Sender {
         stream,
         throttle_kbps,
+        jitter_ms,
+        jitter_state: 0x2545_f491,
+        capture_frames: 0,
         started: Instant::now(),
         seq: 0,
         sent_bytes: 0,
@@ -151,9 +227,29 @@ fn main() {
         report_frames: 0,
     };
     if jpeg {
-        sender.run_jpeg(seconds, &level, &stopped, &start_requested, display_w, display_h, rotation);
+        sender.run_jpeg(
+            seconds,
+            &level,
+            &stopped,
+            &start_requested,
+            display_w,
+            display_h,
+            rotation,
+            codec,
+            codec_fallback,
+        );
     } else {
-        sender.run_h264(seconds, &level, &stopped, &start_requested, display_w, display_h, rotation);
+        sender.run_video(
+            seconds,
+            &level,
+            &stopped,
+            &start_requested,
+            display_w,
+            display_h,
+            rotation,
+            codec,
+            codec_fallback,
+        );
     }
     let elapsed = sender.started.elapsed().as_secs_f64();
     println!(
@@ -167,6 +263,9 @@ fn main() {
 struct Sender {
     stream: TcpStream,
     throttle_kbps: u64,
+    jitter_ms: u64,
+    jitter_state: u64,
+    capture_frames: u64,
     started: Instant,
     seq: u64,
     sent_bytes: u64,
@@ -180,12 +279,29 @@ impl Sender {
     /// teto de banda simulado quando há throttle.
     fn send_frame(&mut self, payload: &[u8], flags: u32) {
         self.seq += 1;
+        // Carimbo de captura a 30 fps pelo contador de
+        // quadros, como o celular: com --jitter-ms a escrita
+        // atrasa mas o carimbo não, que é o que o buffer de
+        // jitter do receptor usa para publicar espaçado.
+        let is_frame = flags & FLAG_CONTROL == 0
+            && !(flags & FLAG_CONFIG != 0 && flags & FLAG_KEYFRAME == 0);
+        if is_frame {
+            self.capture_frames += 1;
+        }
         let header = encode_header(DirectFrameHeader {
             seq: self.seq,
-            timestamp_us: self.started.elapsed().as_micros() as u64,
+            timestamp_us: self.capture_frames * 33_333,
             len: payload.len() as u32,
             flags,
         });
+        if is_frame && self.jitter_ms > 0 {
+            self.jitter_state = self
+                .jitter_state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let delay = (self.jitter_state >> 33) % (self.jitter_ms + 1);
+            std::thread::sleep(Duration::from_millis(delay));
+        }
         for chunk in header.chunks(16 * 1024).chain(payload.chunks(16 * 1024)) {
             self.stream.write_all(chunk).expect("mandar o quadro");
             self.sent_bytes += chunk.len() as u64;
@@ -230,6 +346,8 @@ impl Sender {
         display_w: u32,
         display_h: u32,
         rotation: u16,
+        codec: DirectCodec,
+        codec_fallback: bool,
     ) -> bool {
         if stopped.swap(false, Ordering::SeqCst) {
             self.send_frame(&control_idle_payload(), FLAG_CONTROL);
@@ -240,7 +358,13 @@ impl Sender {
                 std::thread::sleep(Duration::from_millis(50));
             }
             self.send_frame(
-                &control_hello_payload(display_w, display_h, rotation),
+                &control_hello_payload_codec(
+                    display_w,
+                    display_h,
+                    rotation,
+                    codec,
+                    codec_fallback,
+                ),
                 FLAG_CONTROL,
             );
             println!("controle HELLO mandado, voltando a mandar vídeo");
@@ -248,13 +372,20 @@ impl Sender {
         }
         if start_requested.swap(false, Ordering::SeqCst) {
             self.send_frame(
-                &control_hello_payload(display_w, display_h, rotation),
+                &control_hello_payload_codec(
+                    display_w,
+                    display_h,
+                    rotation,
+                    codec,
+                    codec_fallback,
+                ),
                 FLAG_CONTROL,
             );
         }
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_jpeg(
         &mut self,
         seconds: u64,
@@ -264,9 +395,19 @@ impl Sender {
         display_w: u32,
         display_h: u32,
         rotation: u16,
+        codec: DirectCodec,
+        codec_fallback: bool,
     ) {
         while self.started.elapsed() < Duration::from_secs(seconds) {
-            self.handle_stop_start(stopped, start_requested, display_w, display_h, rotation);
+            self.handle_stop_start(
+                stopped,
+                start_requested,
+                display_w,
+                display_h,
+                rotation,
+                codec,
+                codec_fallback,
+            );
             let rate = RATE_LEVELS[level.load(Ordering::Relaxed)];
             let frame_start = Instant::now();
             let payload = test_frame(rate.width, rate.height, self.seq + 1, rate.quality as u8);
@@ -279,7 +420,8 @@ impl Sender {
         }
     }
 
-    fn run_h264(
+    #[allow(clippy::too_many_arguments)]
+    fn run_video(
         &mut self,
         seconds: u64,
         level: &AtomicUsize,
@@ -288,23 +430,36 @@ impl Sender {
         display_w: u32,
         display_h: u32,
         rotation: u16,
+        codec: DirectCodec,
+        codec_fallback: bool,
     ) {
-        let ffmpeg = find_ffmpeg().expect(
-            "ffmpeg não encontrado para gerar H.264, aponte TOMA_FFMPEG ou ponha no PATH",
-        );
+        let ffmpeg = find_ffmpeg().unwrap_or_else(|| {
+            panic!(
+                "ffmpeg não encontrado para gerar {}, aponte TOMA_FFMPEG ou ponha no PATH",
+                codec.label()
+            )
+        });
         let mut current_level = level.load(Ordering::Relaxed);
-        let mut encoder = spawn_encoder(&ffmpeg, H264_RATE_KBPS[current_level]);
-        let mut splitter = AnnexBAuSplitter::new();
+        let mut encoder = spawn_encoder(&ffmpeg, codec, VIDEO_RATE_KBPS[current_level]);
+        let mut splitter = AnnexBAuSplitter::with_codec(codec);
         let mut buffer = [0u8; 64 * 1024];
         while self.started.elapsed() < Duration::from_secs(seconds) {
-            if self.handle_stop_start(stopped, start_requested, display_w, display_h, rotation) {
-                // Câmera reaberta: codificador novo, SPS e
+            if self.handle_stop_start(
+                stopped,
+                start_requested,
+                display_w,
+                display_h,
+                rotation,
+                codec,
+                codec_fallback,
+            ) {
+                // Câmera reaberta: codificador novo, configuração e
                 // keyframe novos, como no celular.
                 let _ = encoder.kill();
                 let _ = encoder.wait();
                 current_level = level.load(Ordering::Relaxed);
-                encoder = spawn_encoder(&ffmpeg, H264_RATE_KBPS[current_level]);
-                splitter = AnnexBAuSplitter::new();
+                encoder = spawn_encoder(&ffmpeg, codec, VIDEO_RATE_KBPS[current_level]);
+                splitter = AnnexBAuSplitter::with_codec(codec);
             }
             // RATE novo reinicia o codificador no bitrate
             // pedido e descarta o backlog do antigo, como o
@@ -314,11 +469,12 @@ impl Sender {
                 current_level = wanted;
                 let _ = encoder.kill();
                 let _ = encoder.wait();
-                encoder = spawn_encoder(&ffmpeg, H264_RATE_KBPS[current_level]);
-                splitter = AnnexBAuSplitter::new();
+                encoder = spawn_encoder(&ffmpeg, codec, VIDEO_RATE_KBPS[current_level]);
+                splitter = AnnexBAuSplitter::with_codec(codec);
                 println!(
-                    "codificador reiniciado a {} kbps",
-                    H264_RATE_KBPS[current_level]
+                    "codificador {} reiniciado a {} kbps",
+                    codec.label(),
+                    VIDEO_RATE_KBPS[current_level]
                 );
             }
             let stdout = encoder.stdout.as_mut().expect("saída do codificador");
@@ -329,9 +485,9 @@ impl Sender {
                 }
                 Ok(n) => {
                     for au in splitter.feed(&buffer[..n]) {
-                        let flags = h264_flags_for_au(&au);
+                        let flags = flags_for_au(codec, &au);
                         self.send_frame(&au, flags);
-                        self.report(current_level, H264_RATE_KBPS[current_level]);
+                        self.report(current_level, VIDEO_RATE_KBPS[current_level]);
                         if self.started.elapsed() >= Duration::from_secs(seconds) {
                             break;
                         }
@@ -348,7 +504,7 @@ impl Sender {
     }
 }
 
-/// ffmpeg do sistema para gerar o H.264 de prova:
+/// ffmpeg do sistema para gerar o vídeo de prova:
 /// TOMA_FFMPEG, ao lado do executável ou no PATH.
 fn find_ffmpeg() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("TOMA_FFMPEG") {
@@ -382,11 +538,20 @@ fn find_ffmpeg() -> Option<PathBuf> {
 }
 
 /// Codificador de prova: padrão em movimento com ruído
-/// temporal, para cena realista em que o x264 de fato gasta
-/// o bitrate pedido, 720p30, keyframe a cada 2 s com SPS e
-/// PPS repetidos, latência zero. O -re entrega em tempo
-/// real; quem segura além disso é o throttle da escrita.
-fn spawn_encoder(ffmpeg: &PathBuf, bitrate_kbps: u32) -> Child {
+/// temporal, para cena realista em que o codificador de fato
+/// gasta o bitrate pedido, 720p30, keyframe a cada 2 s com
+/// configuração repetida, latência zero. H.264 usa libx264,
+/// H.265 usa libx265, os dois Annex B crus. O -re entrega em
+/// tempo real; quem segura além disso é o throttle da escrita.
+fn spawn_encoder(ffmpeg: &PathBuf, codec: DirectCodec, bitrate_kbps: u32) -> Child {
+    let (encoder, params_key, params) = match codec {
+        DirectCodec::H265 => (
+            "libx265",
+            "-x265-params",
+            "repeat-headers=1:keyint=60:min-keyint=60:scenecut=0",
+        ),
+        _ => ("libx264", "-x264-params", "repeat-headers=1:scenecut=0"),
+    };
     let mut cmd = Command::new(ffmpeg);
     cmd.args([
         "-hide_banner",
@@ -398,7 +563,7 @@ fn spawn_encoder(ffmpeg: &PathBuf, bitrate_kbps: u32) -> Child {
         "-i",
         "testsrc2=size=1280x720:rate=30,noise=alls=12:allf=t",
         "-c:v",
-        "libx264",
+        encoder,
         "-preset",
         "superfast",
         "-tune",
@@ -411,10 +576,10 @@ fn spawn_encoder(ffmpeg: &PathBuf, bitrate_kbps: u32) -> Child {
         &format!("{}k", bitrate_kbps / 2),
         "-g",
         "60",
-        "-x264-params",
-        "repeat-headers=1:scenecut=0",
+        params_key,
+        params,
         "-f",
-        "h264",
+        codec.ffmpeg_format().unwrap_or("h264"),
         "pipe:1",
     ])
     .stdin(Stdio::null())

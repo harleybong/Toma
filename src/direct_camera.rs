@@ -3,12 +3,18 @@
 //! O Toma escuta na rede local, o companheiro do celular
 //! conecta com o código de pareamento da tela e manda
 //! quadros do protocolo do núcleo. TOMA-CAM/2, o caminho
-//! principal, é H.264 Annex B decodificado pelo ffmpeg que
+//! principal, é H.265 ou H.264 Annex B decodificado pelo ffmpeg que
 //! já acompanha o app; TOMA-CAM/1, reserva, é JPEG
 //! decodificado pela crate image. Nos dois, o quadro vira
-//! BGRA e é publicado no mesmo FrameSlot da câmera do
-//! Windows, então prévia, selo de fps, contagem de únicos e
-//! bomba de gravação funcionam sem caminho paralelo.
+//! BGRA e passa pelo buffer de jitter do núcleo, que
+//! publica no mesmo FrameSlot da câmera do Windows pelo
+//! carimbo de captura, com atraso alvo de cerca de 2 a 3
+//! quadros: prévia, selo de fps, contagem de únicos e
+//! bomba de gravação funcionam sem caminho paralelo e sem
+//! herdar a chegada irregular da rede. Access unit nunca é
+//! descartada antes do decodificador, isso quebraria a
+//! cadeia H.265 e H.264; quem descarta quadro velho é a
+//! publicação, depois de decodificado, contando o descarte.
 //!
 //! Só fonte conectada aparece: o estado só vira conectado
 //! com a apresentação, desconectou volta para esperando com
@@ -30,8 +36,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use toma_core::direct_camera::{
     decode_header, display_filter, parse_control, AdaptiveRate, BitrateMode, DirectCodec,
-    DirectControl, DirectHello, DirectStats, H264AdaptiveRate, DIRECT_CAMERA_HEADER,
-    DIRECT_CAMERA_PORT,
+    DirectControl, DirectHello, DirectStats, JitterPlayout, VideoAdaptiveRate,
+    DIRECT_CAMERA_HEADER, DIRECT_CAMERA_PORT,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -57,8 +63,11 @@ pub enum DirectStatus {
         delivered_mbps: f64,
         decode_errors: u64,
         frame_age_ms: Option<u64>,
-        /// Codec da sessão, H.264 principal ou JPEG reserva.
+        /// Codec da sessão em uso: H.265, H.264 ou JPEG.
         codec: DirectCodec,
+        /// O celular caiu para H.264 porque o H.265 não
+        /// passou no teste do aparelho. A tela avisa.
+        codec_fallback: bool,
         /// Bitrate que vale agora na v2, kbps: o do nível
         /// da escada no adaptativo, o escolhido no celular
         /// no fixo. Na reserva JPEG é zero, lá o nível pede
@@ -73,6 +82,11 @@ pub enum DirectStatus {
         fixed_bitrate_warning: bool,
         /// Quadros que o decodificador já publicou na sessão.
         decoded_frames: u64,
+        /// Quadros decodificados descartados como velhos
+        /// pelo buffer de jitter da publicação. Contam como
+        /// descartados na tela, separados dos perdidos na
+        /// rede e dos substituídos antes de decodificar.
+        jitter_dropped: u64,
     },
     /// Câmera desligada pelo PC com stop_stream: o celular
     /// liberou a câmera, respondeu IDLE e a sessão segue
@@ -100,7 +114,10 @@ pub struct DirectCameraReceiver {
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
     local_addr: SocketAddr,
-    code: String,
+    /// Código de pareamento vigente, compartilhado com a
+    /// thread que escuta: girar o código vale para a próxima
+    /// conexão sem derrubar a sessão já pareada.
+    code: Arc<Mutex<String>>,
     writer: SharedWriter,
 }
 
@@ -121,15 +138,16 @@ impl DirectCameraReceiver {
         let status = Arc::new(Mutex::new(DirectStatus::Waiting));
         let stop = Arc::new(AtomicBool::new(false));
         let writer: SharedWriter = Arc::new(Mutex::new(None));
+        let code = Arc::new(Mutex::new(code.to_string()));
         let join = {
             let slot = Arc::clone(&slot);
             let status = Arc::clone(&status);
             let stop = Arc::clone(&stop);
             let writer = Arc::clone(&writer);
-            let code = code.to_string();
+            let serve_code = Arc::clone(&code);
             std::thread::Builder::new()
                 .name("toma-camera-direta".to_string())
-                .spawn(move || serve(listener, code, slot, status, stop, writer))
+                .spawn(move || serve(listener, serve_code, slot, status, stop, writer))
                 .map_err(|e| format!("criar a thread da câmera direta: {e}"))?
         };
         Ok(Self {
@@ -138,7 +156,7 @@ impl DirectCameraReceiver {
             stop,
             join: Some(join),
             local_addr,
-            code: code.to_string(),
+            code,
             writer,
         })
     }
@@ -158,14 +176,43 @@ impl DirectCameraReceiver {
         self.local_addr
     }
 
-    pub fn code(&self) -> &str {
-        &self.code
+    pub fn code(&self) -> String {
+        self.code
+            .lock()
+            .map(|code| code.clone())
+            .unwrap_or_default()
+    }
+
+    /// Gira o código de pareamento: a próxima conexão só
+    /// entra com o novo, a sessão já pareada continua. Quem
+    /// quer derrubar a sessão junto chama drop_session.
+    pub fn set_code(&self, code: &str) {
+        if let Ok(mut guard) = self.code.lock() {
+            *guard = code.to_string();
+        }
+    }
+
+    /// Derruba a sessão pareada agora, sem parar de escutar:
+    /// o celular lê o fim da conexão, libera a câmera e só
+    /// volta com o código vigente. Esquecer o aparelho usa
+    /// isto junto do código novo.
+    pub fn drop_session(&self) -> bool {
+        let Ok(mut guard) = self.writer.lock() else {
+            return false;
+        };
+        match guard.take() {
+            Some(stream) => {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Endereço para o QR e para digitar no celular, com o IP
     /// da rede local que quem chama descobriu.
     pub fn pairing_payload(&self, lan_ip: &str) -> Option<String> {
-        toma_core::direct_camera::pairing_payload(lan_ip, self.local_addr.port(), &self.code)
+        toma_core::direct_camera::pairing_payload(lan_ip, self.local_addr.port(), &self.code())
     }
 
     /// Manda o celular desligar a câmera sem desparear:
@@ -220,7 +267,7 @@ fn set_status(status: &Arc<Mutex<DirectStatus>>, next: DirectStatus) {
 
 fn serve(
     listener: TcpListener,
-    code: String,
+    code: Arc<Mutex<String>>,
     slot: Arc<FrameSlot>,
     status: Arc<Mutex<DirectStatus>>,
     stop: Arc<AtomicBool>,
@@ -241,7 +288,9 @@ fn serve(
                 continue;
             }
         };
-        let result = handle_client(stream, &code, &slot, &status, &stop, &writer, &mut stats);
+        let current_code = code.lock().map(|c| c.clone()).unwrap_or_default();
+        let result =
+            handle_client(stream, &current_code, &slot, &status, &stop, &writer, &mut stats);
         // Sessão acabou: STOP e START não têm mais para onde ir.
         if let Ok(mut guard) = writer.lock() {
             *guard = None;
@@ -282,23 +331,26 @@ fn serve(
 }
 
 /// Controlador de taxa da sessão, conforme o codec: JPEG
-/// pede fps e tamanho por nível, H.264 pede bitrate.
+/// pede fps e tamanho por nível, H.265 e H.264 pedem o
+/// mesmo bitrate na mesma escada.
 enum RateCtl {
     Jpeg(AdaptiveRate),
-    H264(H264AdaptiveRate),
+    Video(VideoAdaptiveRate),
 }
 
 impl RateCtl {
     fn new(codec: DirectCodec, bitrate_mode: BitrateMode) -> Self {
         match codec {
             DirectCodec::Mjpeg => RateCtl::Jpeg(AdaptiveRate::new()),
-            DirectCodec::H264 => RateCtl::H264(H264AdaptiveRate::with_mode(bitrate_mode)),
+            DirectCodec::H264 | DirectCodec::H265 => {
+                RateCtl::Video(VideoAdaptiveRate::with_mode(bitrate_mode))
+            }
         }
     }
     fn bitrate_mode(&self) -> BitrateMode {
         match self {
             RateCtl::Jpeg(_) => BitrateMode::Adaptive,
-            RateCtl::H264(rate) => rate.mode(),
+            RateCtl::Video(rate) => rate.mode(),
         }
     }
     /// Troca de modo pedida pelo celular no meio da
@@ -308,7 +360,7 @@ impl RateCtl {
     fn set_bitrate_mode(&mut self, mode: BitrateMode) -> bool {
         match self {
             RateCtl::Jpeg(_) => false,
-            RateCtl::H264(rate) => {
+            RateCtl::Video(rate) => {
                 rate.set_mode(mode);
                 true
             }
@@ -317,31 +369,31 @@ impl RateCtl {
     fn fixed_bitrate_warning(&self) -> bool {
         match self {
             RateCtl::Jpeg(_) => false,
-            RateCtl::H264(rate) => rate.fixed_warning(),
+            RateCtl::Video(rate) => rate.fixed_warning(),
         }
     }
     fn level(&self) -> usize {
         match self {
             RateCtl::Jpeg(rate) => rate.level(),
-            RateCtl::H264(rate) => rate.level(),
+            RateCtl::Video(rate) => rate.level(),
         }
     }
     fn weak(&self) -> bool {
         match self {
             RateCtl::Jpeg(rate) => rate.weak(),
-            RateCtl::H264(rate) => rate.weak(),
+            RateCtl::Video(rate) => rate.weak(),
         }
     }
     fn bitrate_kbps(&self) -> u32 {
         match self {
             RateCtl::Jpeg(_) => 0,
-            RateCtl::H264(rate) => rate.bitrate_kbps(),
+            RateCtl::Video(rate) => rate.bitrate_kbps(),
         }
     }
     fn observe_window(&mut self, frames: u32, window_ms: u32) -> Option<usize> {
         match self {
             RateCtl::Jpeg(rate) => rate.observe_window(frames, window_ms),
-            RateCtl::H264(rate) => rate.observe_window(frames, window_ms),
+            RateCtl::Video(rate) => rate.observe_window(frames, window_ms),
         }
     }
 }
@@ -353,6 +405,12 @@ struct DecodeShared {
     dims: Mutex<(u32, u32)>,
     decoded_frames: AtomicU64,
     decode_errors: AtomicU64,
+    jitter_dropped: AtomicU64,
+    /// Carimbos de captura das access units a caminho do
+    /// ffmpeg, na ordem: a saída passthrough é um quadro
+    /// por access unit, então o carimbo que entra é o do
+    /// quadro que sai. Configuração sozinha não entra.
+    capture_ts: Mutex<std::collections::VecDeque<i64>>,
     /// Milissegundos desde o começo da sessão, u64::MAX
     /// enquanto nenhum quadro foi publicado.
     last_decoded_ms: AtomicU64,
@@ -365,6 +423,8 @@ impl DecodeShared {
             dims: Mutex::new((width, height)),
             decoded_frames: AtomicU64::new(0),
             decode_errors: AtomicU64::new(0),
+            jitter_dropped: AtomicU64::new(0),
+            capture_ts: Mutex::new(std::collections::VecDeque::new()),
             last_decoded_ms: AtomicU64::new(u64::MAX),
             session_start: Instant::now(),
         }
@@ -378,6 +438,17 @@ impl DecodeShared {
             self.session_start.elapsed().as_millis() as u64,
             Ordering::Relaxed,
         );
+    }
+    fn push_capture(&self, capture_us: i64) {
+        if let Ok(mut queue) = self.capture_ts.lock() {
+            queue.push_back(capture_us);
+            while queue.len() > 64 {
+                queue.pop_front();
+            }
+        }
+    }
+    fn pop_capture(&self) -> Option<i64> {
+        self.capture_ts.lock().ok()?.pop_front()
     }
     fn frame_age_ms(&self) -> Option<u64> {
         let last = self.last_decoded_ms.load(Ordering::Relaxed);
@@ -403,19 +474,145 @@ enum SendOutcome {
 }
 
 /// Decodificador da sessão. JPEG é thread com fila de um
-/// quadro, o mais novo; H.264 é o ffmpeg ao lado do app com
+/// quadro, o mais novo; H.265 e H.264 são o ffmpeg ao lado do app com
 /// fila curta de access units, porque access unit não pode
 /// ser descartada no meio da cadeia sem quebrar a imagem
 /// até o próximo keyframe, então a fila cheia segura a
 /// leitura e o TCP segura o celular, que é o sinal que o
 /// controlador de taxa mede.
+
+/// Quadro já decodificado a caminho da publicação, com o
+/// carimbo de captura do celular quando ele é conhecido.
+struct DecodedFrame {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    capture_us: Option<i64>,
+}
+
+/// Publicação com buffer de jitter: thread própria entre o
+/// decodificador e o FrameSlot. O decodificador entrega na
+/// chegada irregular da rede; esta thread publica pelo
+/// carimbo, espaçado, com o atraso alvo do JitterPlayout
+/// do núcleo, descartando quadro velho vencido e contando
+/// o descarte em jitter_dropped. É o que estabiliza o fps
+/// da prévia e o que a bomba de gravação amostra, sem
+/// tocar em access unit antes do decodificador.
+struct PlayoutHandle {
+    tx: Option<SyncSender<DecodedFrame>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl PlayoutHandle {
+    fn sender(&self) -> SyncSender<DecodedFrame> {
+        self.tx.clone().expect("publicação ativa")
+    }
+
+    /// Fecha a entrada e espera: a thread publica o quadro
+    /// mais novo guardado, conta o resto como descartado e
+    /// sai. Nunca pendura o encerramento da sessão.
+    fn shutdown(mut self) {
+        drop(self.tx.take());
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn spawn_playout(
+    slot: Arc<FrameSlot>,
+    shared: Arc<DecodeShared>,
+    fps_milli: u32,
+) -> PlayoutHandle {
+    let (tx, rx) = sync_channel::<DecodedFrame>(8);
+    let join = std::thread::Builder::new()
+        .name("toma-jitter".to_string())
+        .spawn(move || {
+            let epoch = Instant::now();
+            let now_us = |epoch: Instant| epoch.elapsed().as_micros() as i64;
+            let mut playout = JitterPlayout::new(fps_milli);
+            let mut pending: std::collections::HashMap<u64, DecodedFrame> =
+                std::collections::HashMap::new();
+            let mut next_seq: u64 = 0;
+            let mut last_capture: Option<i64> = None;
+            let mut reported_dropped: u64 = 0;
+            let mut report_dropped = |playout: &JitterPlayout, shared: &DecodeShared| {
+                if playout.dropped > reported_dropped {
+                    shared
+                        .jitter_dropped
+                        .fetch_add(playout.dropped - reported_dropped, Ordering::Relaxed);
+                    reported_dropped = playout.dropped;
+                }
+            };
+            loop {
+                let timeout = match playout.next_due_us() {
+                    Some(due) => {
+                        let wait = due - now_us(epoch);
+                        if wait <= 0 {
+                            Duration::ZERO
+                        } else {
+                            Duration::from_micros(wait as u64)
+                        }
+                    }
+                    None => Duration::from_millis(200),
+                };
+                match rx.recv_timeout(timeout) {
+                    Ok(frame) => {
+                        let arrival = now_us(epoch);
+                        // Sem carimbo conhecido, o quadro
+                        // entra um intervalo depois do
+                        // anterior: ritmo espaçado mesmo sem
+                        // carimbo, nunca rajada.
+                        let capture = match frame.capture_us {
+                            Some(capture) => capture,
+                            None => last_capture
+                                .map(|last| last + playout.interval_us())
+                                .unwrap_or(arrival),
+                        };
+                        last_capture = Some(capture);
+                        next_seq += 1;
+                        playout.push(next_seq, capture, arrival);
+                        pending.insert(next_seq, frame);
+                        // Quem o buffer descartou sai da
+                        // espera junto, sem vazar memória.
+                        pending.retain(|seq, _| playout.is_queued(*seq));
+                        report_dropped(&playout, &shared);
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        if let Some(seq) = playout.flush_newest() {
+                            if let Some(frame) = pending.remove(&seq) {
+                                slot.publish(frame.width, frame.height, frame.pixels);
+                                shared.published(frame.width, frame.height);
+                            }
+                        }
+                        report_dropped(&playout, &shared);
+                        return;
+                    }
+                }
+                while let Some(seq) = playout.pop_due(now_us(epoch)) {
+                    if let Some(frame) = pending.remove(&seq) {
+                        slot.publish(frame.width, frame.height, frame.pixels);
+                        shared.published(frame.width, frame.height);
+                    }
+                }
+                report_dropped(&playout, &shared);
+            }
+        })
+        .expect("thread de publicação da câmera direta");
+    PlayoutHandle {
+        tx: Some(tx),
+        join: Some(join),
+    }
+}
+
 enum DecoderHandle {
     Jpeg {
-        pending: Arc<(Mutex<Option<Vec<u8>>>, Condvar)>,
+        pending: Arc<(Mutex<Option<(Vec<u8>, i64)>>, Condvar)>,
         session_done: Arc<AtomicBool>,
         join: Option<JoinHandle<()>>,
     },
-    H264 {
+    Video {
         tx: Option<SyncSender<Vec<u8>>>,
         dead: Arc<AtomicBool>,
         child: Arc<Mutex<Child>>,
@@ -426,13 +623,16 @@ enum DecoderHandle {
 }
 
 impl DecoderHandle {
-    fn send(&self, payload: Vec<u8>) -> SendOutcome {
+    /// `capture_us` é o carimbo do quadro; configuração
+    /// sozinha vai sem carimbo, porque não vira quadro e
+    /// não pode consumir o carimbo do próximo.
+    fn send(&self, payload: Vec<u8>, capture_us: Option<i64>) -> SendOutcome {
         match self {
             DecoderHandle::Jpeg { pending, .. } => {
                 let (lock, cvar) = &**pending;
                 let mut guard = lock.lock().unwrap();
                 let replaced = guard.is_some();
-                *guard = Some(payload);
+                *guard = Some((payload, capture_us.unwrap_or(0)));
                 cvar.notify_one();
                 if replaced {
                     SendOutcome::ReplacedStale
@@ -440,7 +640,7 @@ impl DecoderHandle {
                     SendOutcome::Sent
                 }
             }
-            DecoderHandle::H264 { tx, .. } => match tx {
+            DecoderHandle::Video { tx, .. } => match tx {
                 Some(tx) => match tx.send(payload) {
                     Ok(()) => SendOutcome::Sent,
                     Err(_) => SendOutcome::Dead,
@@ -453,11 +653,11 @@ impl DecoderHandle {
     fn dead(&self) -> bool {
         match self {
             DecoderHandle::Jpeg { .. } => false,
-            DecoderHandle::H264 { dead, .. } => dead.load(Ordering::SeqCst),
+            DecoderHandle::Video { dead, .. } => dead.load(Ordering::SeqCst),
         }
     }
 
-    /// Encerra e espera as threads. No H.264 fecha a entrada
+    /// Encerra e espera as threads. No vídeo fecha a entrada
     /// do ffmpeg e dá um prazo para ele entregar os quadros
     /// que já tinha, depois mata se ele travar: encerrar a
     /// sessão nunca pode pendurar o Toma.
@@ -474,7 +674,7 @@ impl DecoderHandle {
                     let _ = join.join();
                 }
             }
-            DecoderHandle::H264 {
+            DecoderHandle::Video {
                 tx,
                 child,
                 writer_done,
@@ -517,8 +717,11 @@ impl DecoderHandle {
     }
 }
 
-fn spawn_jpeg_decoder(slot: Arc<FrameSlot>, shared: Arc<DecodeShared>) -> DecoderHandle {
-    let pending: Arc<(Mutex<Option<Vec<u8>>>, Condvar)> =
+fn spawn_jpeg_decoder(
+    playout: SyncSender<DecodedFrame>,
+    shared: Arc<DecodeShared>,
+) -> DecoderHandle {
+    let pending: Arc<(Mutex<Option<(Vec<u8>, i64)>>, Condvar)> =
         Arc::new((Mutex::new(None), Condvar::new()));
     let session_done = Arc::new(AtomicBool::new(false));
     let join = {
@@ -541,10 +744,15 @@ fn spawn_jpeg_decoder(slot: Arc<FrameSlot>, shared: Arc<DecodeShared>) -> Decode
                     guard = g;
                 }
             };
+            let (payload, capture_us) = payload;
             match decode_jpeg_bgra(&payload) {
                 Some((w, h, bgra)) => {
-                    slot.publish(w, h, bgra);
-                    shared.published(w, h);
+                    let _ = playout.send(DecodedFrame {
+                        width: w,
+                        height: h,
+                        pixels: bgra,
+                        capture_us: Some(capture_us),
+                    });
                 }
                 None => {
                     shared.decode_errors.fetch_add(1, Ordering::Relaxed);
@@ -559,7 +767,7 @@ fn spawn_jpeg_decoder(slot: Arc<FrameSlot>, shared: Arc<DecodeShared>) -> Decode
     }
 }
 
-/// ffmpeg do decodificador H.264: o mesmo ao lado do app que
+/// ffmpeg do decodificador H.265 e H.264: o mesmo ao lado do app que
 /// a gravação usa. A reserva no PATH com o nome sem .exe é
 /// para a prova fora do Windows; no PC dele quem manda é o
 /// find_ffmpeg da gravação.
@@ -590,17 +798,18 @@ fn no_window(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-fn spawn_h264_decoder(
+fn spawn_video_decoder(
     ffmpeg: &PathBuf,
+    codec: DirectCodec,
     width: u32,
     height: u32,
     rotation: u16,
-    slot: Arc<FrameSlot>,
+    playout: SyncSender<DecodedFrame>,
     shared: Arc<DecodeShared>,
 ) -> Result<DecoderHandle, String> {
     let mut cmd = Command::new(ffmpeg);
     // Sem -fflags nobuffer: provado no ffmpeg 9.1, com ele a
-    // sondagem do H.264 cru não acha o fluxo e sai zero
+    // sondagem do fluxo cru não acha o vídeo e sai zero
     // quadro. probesize mínimo e low_delay já tiram a espera
     // de sondagem, primeiro quadro em cerca de meio segundo
     // contando a partida do codificador. fps_mode
@@ -617,7 +826,7 @@ fn spawn_h264_decoder(
         "-analyzeduration",
         "0",
         "-f",
-        "h264",
+        codec.ffmpeg_format().unwrap_or("h264"),
         "-i",
         "pipe:0",
         "-an",
@@ -637,7 +846,7 @@ fn spawn_h264_decoder(
     no_window(&mut cmd);
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("abrir o ffmpeg para decodificar H.264: {e}"))?;
+        .map_err(|e| format!("abrir o ffmpeg para decodificar {}: {e}", codec.label()))?;
     let mut stdin = child.stdin.take().expect("entrada do ffmpeg");
     let mut stdout = child.stdout.take().expect("saída do ffmpeg");
     let stderr = child.stderr.take().expect("erro do ffmpeg");
@@ -674,8 +883,15 @@ fn spawn_h264_decoder(
                         for pixel in buffer.chunks_exact_mut(4) {
                             pixel[3] = 255;
                         }
-                        slot.publish(width, height, buffer.clone());
-                        shared.published(width, height);
+                        let frame = DecodedFrame {
+                            width,
+                            height,
+                            pixels: buffer.clone(),
+                            capture_us: shared.pop_capture(),
+                        };
+                        if playout.send(frame).is_err() {
+                            break;
+                        }
                     }
                     Ok(false) => break,
                     Err(_) => {
@@ -704,7 +920,7 @@ fn spawn_h264_decoder(
             }
         })
     };
-    Ok(DecoderHandle::H264 {
+    Ok(DecoderHandle::Video {
         tx: Some(tx),
         dead,
         child: Arc::new(Mutex::new(child)),
@@ -712,6 +928,42 @@ fn spawn_h264_decoder(
         stdout_join: Some(stdout_join),
         stderr_join: Some(stderr_join),
     })
+}
+
+/// Decodificador e publicação juntos: toda partida ou
+/// reinício, apresentação, HELLO e troca de codec, cria os
+/// dois e encerra os dois na ordem decodificador depois
+/// publicação, para o quadro mais novo guardado ainda sair.
+fn spawn_decoder_and_playout(
+    codec: DirectCodec,
+    ffmpeg: Option<&PathBuf>,
+    width: u32,
+    height: u32,
+    rotation: u16,
+    fps_milli: u32,
+    slot: &Arc<FrameSlot>,
+    shared: &Arc<DecodeShared>,
+) -> Result<(DecoderHandle, PlayoutHandle), String> {
+    let playout = spawn_playout(Arc::clone(slot), Arc::clone(shared), fps_milli);
+    let decoder = match codec {
+        DirectCodec::Mjpeg => spawn_jpeg_decoder(playout.sender(), Arc::clone(shared)),
+        DirectCodec::H264 | DirectCodec::H265 => match spawn_video_decoder(
+            ffmpeg.expect("ffmpeg conferido para o codec de vídeo"),
+            codec,
+            width,
+            height,
+            rotation,
+            playout.sender(),
+            Arc::clone(shared),
+        ) {
+            Ok(decoder) => decoder,
+            Err(reason) => {
+                playout.shutdown();
+                return Err(reason);
+            }
+        },
+    };
+    Ok((decoder, playout))
 }
 
 /// Lê um quadro inteiro do pipe. Fim limpo entre quadros é
@@ -767,10 +1019,12 @@ fn publish_connected(
             decode_errors: shared.decode_errors.load(Ordering::Relaxed),
             frame_age_ms: shared.frame_age_ms(),
             codec: hello.codec,
+            codec_fallback: hello.codec_fallback,
             bitrate_kbps: rate.bitrate_kbps(),
             bitrate_mode: rate.bitrate_mode(),
             fixed_bitrate_warning: rate.fixed_bitrate_warning(),
             decoded_frames: shared.decoded_frames.load(Ordering::Relaxed),
+            jitter_dropped: shared.jitter_dropped.load(Ordering::Relaxed),
         },
     );
 }
@@ -783,13 +1037,15 @@ fn publish_connected(
 /// visíveis mesmo em zero; leitura e decodificação são
 /// threads separadas; e o receptor mede a taxa que chega e
 /// pede nível menor ao celular por `RATE n`. Na v2 o nível
-/// é bitrate H.264, na reserva JPEG é fps e tamanho.
+/// é bitrate do codec de vídeo, H.265 ou H.264, na reserva
+/// JPEG é fps e tamanho.
 ///
 /// STOP e START desligam e religam a câmera dentro da
 /// sessão: IDLE põe a sessão ociosa com o decodificador
-/// H.264 encerrado, HELLO de controle reinicia o
-/// decodificador com tamanho e rotação novos, sem reparear
-/// e sem os quadros de controle contarem como vídeo.
+/// encerrado, HELLO de controle reinicia o decodificador
+/// com tamanho, rotação e codec novos quando o HELLO traz
+/// codec, sem reparear e sem os quadros de controle
+/// contarem como vídeo.
 fn handle_client(
     stream: TcpStream,
     code: &str,
@@ -819,26 +1075,25 @@ fn handle_client(
         let _ = writer.write_all(b"ERR pairing\n");
         return Err("código de pareamento errado".to_string());
     }
-    // Sem ffmpeg não há decodificação H.264: recusa nomeando
-    // o motivo, para o celular cair para a reserva JPEG em
-    // vez de conectar e mostrar 0 fps calado.
-    let ffmpeg = match hello.codec {
-        DirectCodec::H264 => match find_decoder_ffmpeg() {
+    // Sem ffmpeg não há decodificação de vídeo: recusa
+    // nomeando o codec, para o celular cair para a reserva
+    // JPEG em vez de conectar e mostrar 0 fps calado.
+    let mut ffmpeg = if hello.codec.is_video_codec() {
+        match find_decoder_ffmpeg() {
             Some(path) => Some(path),
             None => {
                 let _ = writer.write_all(b"ERR ffmpeg\n");
-                return Err(
-                    "ffmpeg não encontrado ao lado do Toma para decodificar H.264".to_string(),
-                );
+                return Err(format!(
+                    "ffmpeg não encontrado ao lado do Toma para decodificar {}",
+                    hello.codec.label()
+                ));
             }
-        },
-        DirectCodec::Mjpeg => None,
+        }
+    } else {
+        None
     };
     let mut rate = RateCtl::new(hello.codec, hello.bitrate_mode);
-    let version = match hello.codec {
-        DirectCodec::Mjpeg => 1,
-        DirectCodec::H264 => 2,
-    };
+    let version = if hello.codec == DirectCodec::Mjpeg { 1 } else { 2 };
     // No fixo a confirmação vai sem RATE: mandar nível de
     // adaptação atropelaria o bitrate escolhido no celular.
     let ok_line = if rate.bitrate_mode().is_fixed() {
@@ -860,20 +1115,21 @@ fn handle_client(
         .map_err(|e| format!("preparar a recepção: {e}"))?;
 
     let shared = Arc::new(DecodeShared::new(hello.width, hello.height));
-    let mut decoder: Option<DecoderHandle> = Some(match hello.codec {
-        DirectCodec::Mjpeg => spawn_jpeg_decoder(Arc::clone(slot), Arc::clone(&shared)),
-        DirectCodec::H264 => match spawn_h264_decoder(
-            ffmpeg.as_ref().expect("ffmpeg conferido na apresentação"),
-            hello.width,
-            hello.height,
-            hello.rotation,
-            Arc::clone(slot),
-            Arc::clone(&shared),
-        ) {
-            Ok(decoder) => decoder,
-            Err(reason) => return Err(reason),
-        },
-    });
+    let (decoder, playout) = match spawn_decoder_and_playout(
+        hello.codec,
+        ffmpeg.as_ref(),
+        hello.width,
+        hello.height,
+        hello.rotation,
+        hello.fps_milli,
+        slot,
+        &shared,
+    ) {
+        Ok(pair) => pair,
+        Err(reason) => return Err(reason),
+    };
+    let mut decoder: Option<DecoderHandle> = Some(decoder);
+    let mut playout: Option<PlayoutHandle> = Some(playout);
     // Conectado já na apresentação: 0 quadros aparece com
     // contador e aviso, nunca espera calada.
     publish_connected(status, &hello, &rate, stats, 0, 0.0, 0.0, &shared, false);
@@ -936,7 +1192,10 @@ fn handle_client(
             if decoder.as_ref().map(|d| d.dead()).unwrap_or(false) {
                 break Ok((
                     hello.name.clone(),
-                    "decodificador H.264 parou, veja o log do ffmpeg".to_string(),
+                    format!(
+                        "decodificador {} parou, veja o log do ffmpeg",
+                        hello.codec.label()
+                    ),
                 ));
             }
         }
@@ -997,11 +1256,13 @@ fn handle_client(
                         Some(DirectControl::Idle) => {
                             idle = true;
                             // Libera o decodificador junto com
-                            // a câmera; a sessão segue pareada.
-                            if hello.codec == DirectCodec::H264 {
-                                if let Some(decoder) = decoder.take() {
-                                    decoder.shutdown();
-                                }
+                            // a câmera, qualquer codec; a sessão
+                            // segue pareada esperando o START.
+                            if let Some(decoder) = decoder.take() {
+                                decoder.shutdown();
+                            }
+                            if let Some(playout) = playout.take() {
+                                playout.shutdown();
                             }
                             set_status(
                                 status,
@@ -1015,6 +1276,8 @@ fn handle_client(
                             height,
                             rotation,
                             bitrate_mode,
+                            codec,
+                            codec_fallback,
                         }) => {
                             hello.width = width;
                             hello.height = height;
@@ -1022,26 +1285,67 @@ fn handle_client(
                             if let Some(mode) = bitrate_mode {
                                 hello.bitrate_mode = mode;
                             }
+                            // Codec novo no HELLO vale na hora,
+                            // com decodificador reiniciado no
+                            // formato certo; sem codec no HELLO
+                            // fica o da apresentação, como no
+                            // companheiro atual. O aviso de
+                            // fallback acompanha o campo quando
+                            // ele vem, limpa ao trocar de codec
+                            // sem o campo e fica se nada mudou.
+                            let previous_codec = hello.codec;
+                            if let Some(new_codec) = codec {
+                                hello.codec = new_codec;
+                            }
+                            hello.codec_fallback = match codec_fallback {
+                                Some(fallback) => fallback,
+                                None if codec.is_some() && codec != Some(previous_codec) => {
+                                    false
+                                }
+                                None if hello.codec != DirectCodec::H264 => false,
+                                None => hello.codec_fallback,
+                            };
+                            if hello.codec != DirectCodec::H264 {
+                                hello.codec_fallback = false;
+                            }
+                            if hello.codec.is_video_codec() && ffmpeg.is_none() {
+                                ffmpeg = find_decoder_ffmpeg();
+                                if ffmpeg.is_none() {
+                                    break Ok((
+                                        hello.name.clone(),
+                                        format!(
+                                            "ffmpeg não encontrado ao lado do Toma para decodificar {}",
+                                            hello.codec.label()
+                                        ),
+                                    ));
+                                }
+                            }
                             if let Ok(mut dims) = shared.dims.lock() {
                                 *dims = (width, height);
                             }
                             shared.reset_frame_age();
-                            if hello.codec == DirectCodec::H264 {
-                                if let Some(decoder) = decoder.take() {
-                                    decoder.shutdown();
+                            if let Some(decoder) = decoder.take() {
+                                decoder.shutdown();
+                            }
+                            if let Some(old_playout) = playout.take() {
+                                old_playout.shutdown();
+                            }
+                            match spawn_decoder_and_playout(
+                                hello.codec,
+                                ffmpeg.as_ref(),
+                                width,
+                                height,
+                                rotation,
+                                hello.fps_milli,
+                                slot,
+                                &shared,
+                            ) {
+                                Ok((new_decoder, new_playout)) => {
+                                    decoder = Some(new_decoder);
+                                    playout = Some(new_playout);
                                 }
-                                match spawn_h264_decoder(
-                                    ffmpeg.as_ref().expect("ffmpeg conferido na apresentação"),
-                                    width,
-                                    height,
-                                    rotation,
-                                    Arc::clone(slot),
-                                    Arc::clone(&shared),
-                                ) {
-                                    Ok(new_decoder) => decoder = Some(new_decoder),
-                                    Err(reason) => {
-                                        break Ok((hello.name.clone(), reason));
-                                    }
+                                Err(reason) => {
+                                    break Ok((hello.name.clone(), reason));
                                 }
                             }
                             // Câmera reaberta é partida nova:
@@ -1123,15 +1427,17 @@ fn handle_client(
                 }
 
                 if frame.is_config_only() {
-                    // SPS/PPS sozinhos: vão ao decodificador,
+                    // Configuração sozinha, SPS/PPS ou VPS/SPS/PPS: vai ao decodificador,
                     // não contam quadro nem fps entregue.
                     if stats.observe_nonframe(frame.seq) && !idle {
                         if let Some(decoder) = &decoder {
-                            if matches!(decoder.send(payload.clone()), SendOutcome::Dead) {
+                            if matches!(decoder.send(payload.clone(), None), SendOutcome::Dead) {
                                 break Ok((
                                     hello.name.clone(),
-                                    "decodificador H.264 parou ao receber a configuração"
-                                        .to_string(),
+                                    format!(
+                                        "decodificador {} parou ao receber a configuração",
+                                        hello.codec.label()
+                                    ),
                                 ));
                             }
                         }
@@ -1152,7 +1458,13 @@ fn handle_client(
                 window_frames += 1;
                 window_bytes += payload.len() as u64;
                 last_frame_at = Some(Instant::now());
-                match decoder.as_ref().map(|d| d.send(payload.clone())) {
+                if hello.codec.is_video_codec() {
+                    shared.push_capture(frame.timestamp_us as i64);
+                }
+                match decoder
+                    .as_ref()
+                    .map(|d| d.send(payload.clone(), Some(frame.timestamp_us as i64)))
+                {
                     Some(SendOutcome::ReplacedStale) => stats.stale_dropped += 1,
                     Some(SendOutcome::Dead) | None => {
                         break Ok((
@@ -1203,6 +1515,9 @@ fn handle_client(
     if let Some(decoder) = decoder.take() {
         decoder.shutdown();
     }
+    if let Some(playout) = playout.take() {
+        playout.shutdown();
+    }
     result
 }
 
@@ -1230,9 +1545,10 @@ mod tests {
     use super::*;
     use std::time::Instant;
     use toma_core::direct_camera::{
-        control_bitrate_payload, control_hello_payload, control_idle_payload, encode_header,
-        h264_flags_for_au, hello_line, hello_line_v2, hello_line_v2_bitrate, AnnexBAuSplitter,
-        BitrateMode, DirectFrameHeader, FLAG_CONTROL, H264_RATE_KBPS,
+        control_bitrate_payload, control_hello_payload, control_hello_payload_codec,
+        control_idle_payload, encode_header, flags_for_au, h264_flags_for_au, hello_line,
+        hello_line_v2, hello_line_v2_bitrate, hello_line_v2_codec, AnnexBAuSplitter, BitrateMode,
+        DirectFrameHeader, FLAG_CONTROL, H264_RATE_KBPS,
     };
 
     fn jpeg_frame(width: u32, height: u32, shade: u8) -> Vec<u8> {
@@ -1327,6 +1643,61 @@ mod tests {
         assert!(receiver.frame_slot().latest().unwrap().seq > first_seq);
     }
 
+
+    #[test]
+    fn rajada_irregular_descarta_velho_no_jitter_e_publica() {
+        // Chegada em rajada com carimbo espaçado a 30 fps:
+        // a fila de publicação tem teto, o velho conta
+        // descartado por jitter e o resto publica espaçado,
+        // sem rajada de quadros atrasados no FrameSlot.
+        let receiver =
+            DirectCameraReceiver::start("127.0.0.1:0", "234567").expect("receptor de teste");
+        let mut stream = TcpStream::connect(receiver.local_addr()).unwrap();
+        stream
+            .write_all(hello_line("234567", 320, 180, 30000, "Galaxy S25+").as_bytes())
+            .unwrap();
+        let mut reply = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut reply)
+            .unwrap();
+        assert!(reply.starts_with("OK TOMA-CAM/1 RATE "));
+        for seq in 1..=12u64 {
+            let payload = jpeg_frame(320, 180, (seq * 20) as u8);
+            let header = encode_header(DirectFrameHeader {
+                seq,
+                timestamp_us: seq * 33_333,
+                len: payload.len() as u32,
+                flags: 0,
+            });
+            stream.write_all(&header).unwrap();
+            stream.write_all(&payload).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Espera a publicação drenar pelo carimbo.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut jitter_dropped = 0;
+        let mut decoded_frames = 0;
+        while Instant::now() < deadline {
+            if let DirectStatus::Connected {
+                jitter_dropped: dropped,
+                decoded_frames: decoded,
+                ..
+            } = receiver.status()
+            {
+                jitter_dropped = dropped;
+                decoded_frames = decoded;
+                if decoded + dropped >= 10 {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(decoded_frames >= 4, "publicados: {decoded_frames}");
+        assert!(jitter_dropped >= 1, "descartados por jitter: {jitter_dropped}");
+        assert!(receiver.frame_slot().latest().is_some());
+        drop(stream);
+    }
+
     #[test]
     fn quadro_fragmentado_lento_nao_dessincroniza() {
         // Regressão do teste real: quadro chegando em pedaços
@@ -1389,11 +1760,20 @@ mod tests {
         assert!(!receiver.start_stream(), "sem sessão, START não tem destino");
     }
 
-    /// Access units H.264 de verdade geradas pelo ffmpeg do
-    /// sistema, como o celular mandaria. Sem ffmpeg o teste
-    /// da v2 não tem o que provar e sai calado.
-    fn h264_access_units() -> Option<Vec<Vec<u8>>> {
+    /// Access units de verdade geradas pelo ffmpeg do
+    /// sistema, como o celular mandaria. Sem ffmpeg ou sem
+    /// o codificador, o teste da v2 não tem o que provar e
+    /// sai calado.
+    fn video_access_units(codec: DirectCodec) -> Option<Vec<Vec<u8>>> {
         let ffmpeg = find_decoder_ffmpeg()?;
+        let (encoder, params_key, params) = match codec {
+            DirectCodec::H265 => (
+                "libx265",
+                "-x265-params",
+                "repeat-headers=1:keyint=15:min-keyint=15:scenecut=0",
+            ),
+            _ => ("libx264", "-x264-params", "repeat-headers=1:scenecut=0"),
+        };
         let output = Command::new(ffmpeg)
             .args([
                 "-hide_banner",
@@ -1404,17 +1784,17 @@ mod tests {
                 "-i",
                 "testsrc2=size=320x180:rate=30:duration=0.5",
                 "-c:v",
-                "libx264",
+                encoder,
                 "-preset",
                 "veryfast",
                 "-tune",
                 "zerolatency",
                 "-g",
                 "15",
-                "-x264-params",
-                "repeat-headers=1:scenecut=0",
+                params_key,
+                params,
                 "-f",
-                "h264",
+                codec.ffmpeg_format()?,
                 "pipe:1",
             ])
             .output()
@@ -1422,13 +1802,17 @@ mod tests {
         if !output.status.success() || output.stdout.is_empty() {
             return None;
         }
-        let mut splitter = AnnexBAuSplitter::new();
+        let mut splitter = AnnexBAuSplitter::with_codec(codec);
         let mut aus = splitter.feed(&output.stdout);
         aus.extend(splitter.flush());
         if aus.len() < 10 {
             return None;
         }
         Some(aus)
+    }
+
+    fn h264_access_units() -> Option<Vec<Vec<u8>>> {
+        video_access_units(DirectCodec::H264)
     }
 
     fn send_au(stream: &mut TcpStream, seq: u64, payload: &[u8], flags: u32) {
@@ -1684,5 +2068,147 @@ mod tests {
             Err(_) => {}
         }
         drop(receiver);
+    }
+
+    #[test]
+    fn h265_decodifica_e_hello_troca_de_codec_sem_reparear() {
+        let (Some(h264_aus), Some(h265_aus)) = (
+            video_access_units(DirectCodec::H264),
+            video_access_units(DirectCodec::H265),
+        ) else {
+            return;
+        };
+        let receiver =
+            DirectCameraReceiver::start("127.0.0.1:0", "234567").expect("receptor de teste");
+        let mut stream = TcpStream::connect(receiver.local_addr()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut lines = BufReader::new(stream.try_clone().unwrap());
+        // Começa em H.264 com fallback do HEVC anunciado.
+        stream
+            .write_all(
+                hello_line_v2_codec(
+                    "234567",
+                    320,
+                    180,
+                    30000,
+                    DirectCodec::H264,
+                    0,
+                    BitrateMode::Adaptive,
+                    true,
+                    "Galaxy S25+",
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut reply = String::new();
+        lines.read_line(&mut reply).unwrap();
+        assert_eq!(reply, "OK TOMA-CAM/2 RATE 1\n");
+        let mut seq = 0u64;
+        for au in &h264_aus {
+            seq += 1;
+            send_au(&mut stream, seq, au, flags_for_au(DirectCodec::H264, au));
+        }
+        match wait_decoded(&receiver, h264_aus.len() as u64 - 2) {
+            DirectStatus::Connected {
+                codec,
+                codec_fallback,
+                bitrate_kbps,
+                level,
+                ..
+            } => {
+                assert_eq!(codec, DirectCodec::H264);
+                assert!(codec_fallback, "fallback aparece no estado");
+                assert_eq!(bitrate_kbps, H264_RATE_KBPS[level], "mesma escada");
+            }
+            other => panic!("esperava conectado H.264 com fallback, veio {other:?}"),
+        }
+        // STOP e START com codec novo no HELLO: decodificador
+        // reinicia em H.265, fallback limpa, sem reparear.
+        assert!(receiver.stop_stream());
+        assert!(wait_line(&mut lines, "STOP"));
+        seq += 1;
+        send_au(&mut stream, seq, &control_idle_payload(), FLAG_CONTROL);
+        assert!(matches!(
+            wait_status(&receiver, "stopped"),
+            DirectStatus::Stopped { .. }
+        ));
+        assert!(receiver.start_stream());
+        assert!(wait_line(&mut lines, "START"));
+        seq += 1;
+        send_au(
+            &mut stream,
+            seq,
+            &control_hello_payload_codec(320, 180, 0, DirectCodec::H265, false),
+            FLAG_CONTROL,
+        );
+        for au in &h265_aus {
+            seq += 1;
+            send_au(&mut stream, seq, au, flags_for_au(DirectCodec::H265, au));
+        }
+        let total = (h264_aus.len() + h265_aus.len()) as u64;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            let status = receiver.status();
+            let settled = matches!(
+                &status,
+                DirectStatus::Connected { codec: DirectCodec::H265, codec_fallback: false, stats, decoded_frames, .. }
+                    if stats.unique == total && *decoded_frames >= total - 2
+            );
+            if settled || Instant::now() > deadline {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        match status {
+            DirectStatus::Connected {
+                codec,
+                codec_fallback,
+                stats,
+                width,
+                height,
+                ..
+            } => {
+                assert_eq!(codec, DirectCodec::H265);
+                assert!(!codec_fallback, "H.265 em uso limpa o aviso");
+                assert_eq!(stats.unique, total, "controle não conta como quadro");
+                assert_eq!((width, height), (320, 180));
+            }
+            other => panic!("esperava conectado H.265 após HELLO, veio {other:?}"),
+        }
+        let frame = receiver.frame_slot().latest().expect("quadro H.265 no slot");
+        assert_eq!((frame.width, frame.height), (320, 180));
+        assert_eq!(frame.pixels[3], 255, "alfa forçado");
+        drop(receiver);
+    }
+
+    #[test]
+    fn girar_codigo_e_derrubar_sessao_para_esquecer_aparelho() {
+        let receiver =
+            DirectCameraReceiver::start("127.0.0.1:0", "234567").expect("receptor de teste");
+        let addr = receiver.local_addr();
+        send_session(addr, "234567", 2);
+        let _ = wait_status(&receiver, "disconnected");
+        // Código novo vale para a próxima conexão e derrubar
+        // a sessão não para de escutar.
+        receiver.set_code("654321");
+        assert_eq!(receiver.code(), "654321");
+        assert!(!receiver.drop_session(), "sem sessão viva, nada a derrubar");
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .write_all(hello_line("234567", 320, 180, 30000, "Galaxy S25+").as_bytes())
+            .unwrap();
+        let mut reply = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut reply)
+            .unwrap();
+        assert_eq!(reply, "ERR pairing\n", "código velho não entra mais");
+        drop(stream);
+        send_session(addr, "654321", 2);
+        match wait_status(&receiver, "disconnected") {
+            DirectStatus::Disconnected { reconnects, .. } => assert_eq!(reconnects, 2),
+            other => panic!("esperava reconexão com código novo, veio {other:?}"),
+        }
     }
 }

@@ -10,6 +10,12 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Atualização pelas releases do GitHub: pedir ao sistema
+         para instalar o APK baixado. A confirmação é sempre do
+         instalador do Android e o usuário pode revogar a
+         permissão de fontes desconhecidas quando quiser. A rede
+         usada é a INTERNET já declarada acima. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <uses-feature android:name="android.hardware.camera.any" android:required="true" />
 
@@ -37,6 +43,18 @@
                 <data android:scheme="toma-cam" android:host="pair" />
             </intent-filter>
         </activity>
+
+        <!-- Entrega o APK de atualização ao instalador do sistema,
+             restrito à pasta updates/ do cache (file_paths.xml). -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <service
             android:name=".StreamService"

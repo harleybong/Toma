@@ -6,6 +6,7 @@
 //! Com o emissor de prova do outro lado:
 //!   toma-cam-proof 25
 //!   toma-cam-sender 127.0.0.1 47821 234567 20 2500
+//!   toma-cam-sender 127.0.0.1 47821 234567 20 0 --codec hevc
 #[path = "../direct_camera.rs"]
 mod direct_camera;
 // O receptor usa crate::record::find_ffmpeg, que no app é o
@@ -108,20 +109,27 @@ fn main() {
                 width,
                 height,
                 codec,
+                codec_fallback,
                 bitrate_kbps,
                 delivered_fps,
                 delivered_mbps,
                 decoded_frames,
                 decode_errors,
+                jitter_dropped,
                 ..
             } => {
                 println!(
-                    "t={:.0}s {:?} {}x{} nível {level} ({} kbps) fraco={weak} \
+                    "t={:.0}s {}{} {}x{} nível {level} ({} kbps) fraco={weak} \
                      entregue {delivered_fps:.1} fps {delivered_mbps:.2} Mbps \
                      recebidos={} (+{}/s) decodificados={} (+{}/s) \
-                     descartados={} atrasados={} erros={}",
+                     descartados={} atrasados={} jitter={} erros={}",
                     started.elapsed().as_secs_f64(),
-                    codec,
+                    codec.label(),
+                    if codec_fallback {
+                        " (fallback do HEVC)"
+                    } else {
+                        ""
+                    },
                     width,
                     height,
                     bitrate_kbps,
@@ -131,6 +139,7 @@ fn main() {
                     decoded_frames - last_decoded,
                     stats.dropped,
                     stats.stale_dropped,
+                    jitter_dropped,
                     decode_errors,
                 );
                 last_unique = stats.unique;

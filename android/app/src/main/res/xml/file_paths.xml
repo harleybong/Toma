@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Só a pasta de atualização no cache privado é exposta, e só
+     para o instalador do sistema ler o APK baixado. -->
+<paths>
+    <cache-path name="updates" path="updates/" />
+</paths>

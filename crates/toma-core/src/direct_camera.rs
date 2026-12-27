@@ -12,8 +12,8 @@
 //! 640x360 a 0 fps na mesma rede em que a Câmera Virtual do
 //! Windows ia bem: JPEG de cena real pede 6 a 17 Mbps, banda
 //! que o Wi-Fi do celular não sustentou. TOMA-CAM/2 é o
-//! caminho principal: H.264 Annex B, uma access unit por
-//! quadro, 30 fps, bitrate adaptativo de 8 Mbps a 1 Mbps
+//! caminho principal: H.265 ou H.264 Annex B, uma access
+//! unit por quadro, 30 fps, bitrate adaptativo de 8 Mbps a 1 Mbps
 //! pedido pelo receptor com `RATE n`, ou bitrate fixo
 //! escolhido no celular, em que o receptor não manda
 //! `RATE` nenhum, decodificado pelo ffmpeg que já
@@ -26,7 +26,7 @@
 /// Porta padrão da câmera direta na rede local.
 pub const DIRECT_CAMERA_PORT: u16 = 47821;
 /// Teto de um quadro. JPEG 1080p com qualidade alta e access
-/// unit H.264 com IDR a 8 Mbps ficam bem abaixo disso; acima
+/// unit H.265 ou H.264 com IDR a 8 Mbps ficam bem abaixo disso; acima
 /// é quadro quebrado ou abuso, descarta a conexão em vez de
 /// alocar sem limite.
 pub const DIRECT_CAMERA_MAX_FRAME: usize = 2 * 1024 * 1024;
@@ -71,16 +71,66 @@ fn valid_ipv4(host: &str) -> bool {
             .all(|p| !p.is_empty() && p.len() <= 3 && p.parse::<u8>().is_ok())
 }
 
-/// Codec da sessão, escolhido na apresentação. H.264 é o
-/// caminho principal, JPEG fica de reserva para celular sem
-/// codificador H.264 utilizável.
+/// Codec da sessão, escolhido na apresentação. H.265 e
+/// H.264 são o caminho principal da v2, com o mesmo
+/// bitrate e a mesma escada; JPEG fica de reserva para
+/// celular sem codificador de vídeo utilizável.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectCodec {
     Mjpeg,
     H264,
+    H265,
 }
 
-/// Modo de bitrate da v2 H.264, escolhido no celular.
+impl DirectCodec {
+    /// Rótulo para a tela: o codec em uso, sem abreviar.
+    pub fn label(&self) -> &'static str {
+        match self {
+            DirectCodec::Mjpeg => "JPEG",
+            DirectCodec::H264 => "H.264",
+            DirectCodec::H265 => "H.265",
+        }
+    }
+
+    /// Token do protocolo, na apresentação e no controle.
+    pub fn token(&self) -> &'static str {
+        match self {
+            DirectCodec::Mjpeg => "MJPEG",
+            DirectCodec::H264 => "H264",
+            DirectCodec::H265 => "H265",
+        }
+    }
+
+    /// Codec de vídeo da v2, decodificado pelo ffmpeg e com
+    /// bitrate de codificador; JPEG é a reserva quadro a
+    /// quadro, sem bitrate.
+    pub fn is_video_codec(&self) -> bool {
+        matches!(self, DirectCodec::H264 | DirectCodec::H265)
+    }
+
+    /// Formato de entrada crua do ffmpeg, `-f`: `hevc` para
+    /// H.265, `h264` para H.264. JPEG não vai para o ffmpeg.
+    pub fn ffmpeg_format(&self) -> Option<&'static str> {
+        match self {
+            DirectCodec::Mjpeg => None,
+            DirectCodec::H264 => Some("h264"),
+            DirectCodec::H265 => Some("hevc"),
+        }
+    }
+
+    /// Token de vídeo aceito na apresentação v2 e no HELLO
+    /// de controle. `HEVC` entra como sinônimo de H265 para
+    /// companheiro que nomeie pelo nome do formato.
+    pub fn from_video_token(token: &str) -> Option<Self> {
+        match token {
+            "H264" => Some(DirectCodec::H264),
+            "H265" | "HEVC" => Some(DirectCodec::H265),
+            _ => None,
+        }
+    }
+}
+
+/// Modo de bitrate da v2, H.265 ou H.264, escolhido no celular.
 /// Adaptativo é a escada do receptor, `RATE n` de 8 Mbps a
 /// 1 Mbps conforme o fps entregue. Fixo é o valor que a
 /// pessoa escolheu no companheiro: o receptor não manda
@@ -129,8 +179,13 @@ impl BitrateMode {
 /// `TOMA-CAM/1 <código> <largura> <altura> <fps_milli> MJPEG <nome>`
 /// Largura e altura são as do JPEG, já em pé.
 ///
-/// v2, principal H.264:
-/// `TOMA-CAM/2 <código> <displayW> <displayH> 30000 H264 <rotation> <nome>`
+/// v2, principal H.265 ou H.264:
+/// `TOMA-CAM/2 <código> <displayW> <displayH> 30000 H265 <rotation> <nome>`
+/// O token do codec é `H265` ou `H264`. O campo opcional
+/// `codecFallback=hevc`, antes do nome, diz que o celular
+/// tentou H.265, ele não passou no teste do aparelho e a
+/// sessão caiu para H.264: só vale com token `H264`, e a
+/// tela avisa em vez de fingir que H.265 está em uso.
 /// Largura e altura são as de exibição, já com a rotação
 /// aplicada: é o tamanho do quadro que o Toma publica.
 /// `rotation` é o giro horário, 0, 90, 180 ou 270 graus, que
@@ -156,21 +211,28 @@ pub struct DirectHello {
     /// Modo de bitrate da v2; na v1 e sem os campos na
     /// apresentação é sempre adaptativo.
     pub bitrate_mode: BitrateMode,
+    /// O celular caiu para H.264 porque o H.265 não passou
+    /// no teste do aparelho, campo `codecFallback=hevc`.
+    /// Só é verdade com codec H264; sem o campo, falso.
+    pub codec_fallback: bool,
     pub name: String,
 }
 
 pub fn parse_hello(line: &str) -> Option<DirectHello> {
     let line = line.trim_end();
     let version = line.split(' ').next()?;
-    // Campos de bitrate da v2 saem da linha antes do resto:
-    // valem em qualquer posição depois da versão, antes ou
-    // depois do nome, e o nome fica sem eles. Campo
-    // repetido ou valor inválido é apresentação quebrada.
+    // Campos de bitrate e de fallback da v2 saem da linha
+    // antes do resto: valem em qualquer posição depois da
+    // versão, o lugar canônico é antes do nome, e o nome
+    // fica sem eles. Campo repetido ou valor inválido é
+    // apresentação quebrada.
     let mut bitrate_mode = BitrateMode::Adaptive;
+    let mut codec_fallback = false;
     let cleaned;
     let line = if version == "TOMA-CAM/2" {
         let mut mode_token: Option<&str> = None;
         let mut kbps_token: Option<&str> = None;
+        let mut fallback_token: Option<&str> = None;
         let mut kept: Vec<&str> = Vec::new();
         for token in line.split(' ') {
             if let Some(value) = token.strip_prefix("bitrateMode=") {
@@ -179,6 +241,10 @@ pub fn parse_hello(line: &str) -> Option<DirectHello> {
                 }
             } else if let Some(value) = token.strip_prefix("bitrateKbps=") {
                 if kbps_token.replace(value).is_some() {
+                    return None;
+                }
+            } else if let Some(value) = token.strip_prefix("codecFallback=") {
+                if fallback_token.replace(value).is_some() {
                     return None;
                 }
             } else if !token.is_empty() {
@@ -190,6 +256,11 @@ pub fn parse_hello(line: &str) -> Option<DirectHello> {
             Some("fixed") => BitrateMode::fixed(kbps_token?.parse().ok()?)?,
             Some(_) => return None,
         };
+        codec_fallback = match fallback_token {
+            None => false,
+            Some("hevc") => true,
+            Some(_) => return None,
+        };
         cleaned = kept.join(" ");
         cleaned.as_str()
     } else {
@@ -197,9 +268,9 @@ pub fn parse_hello(line: &str) -> Option<DirectHello> {
     };
     // A v2 tem um campo a mais, a rotação, antes do nome.
     let mut parts = line.splitn(if version == "TOMA-CAM/2" { 8 } else { 7 }, ' ');
-    let codec = match parts.next()? {
-        "TOMA-CAM/1" => DirectCodec::Mjpeg,
-        "TOMA-CAM/2" => DirectCodec::H264,
+    let is_v2 = match parts.next()? {
+        "TOMA-CAM/1" => false,
+        "TOMA-CAM/2" => true,
         _ => return None,
     };
     let code = parts.next()?.to_string();
@@ -209,22 +280,25 @@ pub fn parse_hello(line: &str) -> Option<DirectHello> {
     let width: u32 = parts.next()?.parse().ok()?;
     let height: u32 = parts.next()?.parse().ok()?;
     let fps_milli: u32 = parts.next()?.parse().ok()?;
-    let rotation = match codec {
-        DirectCodec::Mjpeg => {
-            if parts.next()? != "MJPEG" {
-                return None;
-            }
-            0
+    let (codec, rotation) = if !is_v2 {
+        if parts.next()? != "MJPEG" {
+            return None;
         }
-        DirectCodec::H264 => {
-            if parts.next()? != "H264" {
-                return None;
-            }
-            match parts.next()?.parse::<u16>().ok()? {
-                rotation @ (0 | 90 | 180 | 270) => rotation,
-                _ => return None,
-            }
+        (DirectCodec::Mjpeg, 0)
+    } else {
+        // Token do codec da v2: H265 ou H264, mais nada.
+        let codec = DirectCodec::from_video_token(parts.next()?)?;
+        // Fallback é cair do H.265 para o H.264: com H.265
+        // em uso o campo se contradiz e a apresentação é
+        // quebrada, não vira aviso falso na tela.
+        if codec_fallback && codec != DirectCodec::H264 {
+            return None;
         }
+        let rotation = match parts.next()?.parse::<u16>().ok()? {
+            rotation @ (0 | 90 | 180 | 270) => rotation,
+            _ => return None,
+        };
+        (codec, rotation)
     };
     let name = parts.next().unwrap_or("Celular").trim().to_string();
     if !(160..=3840).contains(&width)
@@ -243,6 +317,7 @@ pub fn parse_hello(line: &str) -> Option<DirectHello> {
         codec,
         rotation,
         bitrate_mode,
+        codec_fallback,
         name,
     })
 }
@@ -275,12 +350,46 @@ pub fn hello_line_v2_bitrate(
     bitrate_mode: BitrateMode,
     name: &str,
 ) -> String {
+    hello_line_v2_codec(
+        code,
+        display_width,
+        display_height,
+        fps_milli,
+        DirectCodec::H264,
+        rotation,
+        bitrate_mode,
+        false,
+        name,
+    )
+}
+
+/// Apresentação v2 completa: codec H.265 ou H.264, modo de
+/// bitrate e fallback, campos antes do nome. O fallback só
+/// sai com H.264, que é para onde o celular caiu.
+#[allow(clippy::too_many_arguments)]
+pub fn hello_line_v2_codec(
+    code: &str,
+    display_width: u32,
+    display_height: u32,
+    fps_milli: u32,
+    codec: DirectCodec,
+    rotation: u16,
+    bitrate_mode: BitrateMode,
+    codec_fallback: bool,
+    name: &str,
+) -> String {
+    let token = codec.token();
+    let fallback = if codec_fallback && codec == DirectCodec::H264 {
+        " codecFallback=hevc"
+    } else {
+        ""
+    };
     match bitrate_mode {
         BitrateMode::Adaptive => format!(
-            "TOMA-CAM/2 {code} {display_width} {display_height} {fps_milli} H264 {rotation} bitrateMode=adaptive {name}\n"
+            "TOMA-CAM/2 {code} {display_width} {display_height} {fps_milli} {token} {rotation} bitrateMode=adaptive{fallback} {name}\n"
         ),
         BitrateMode::Fixed { kbps } => format!(
-            "TOMA-CAM/2 {code} {display_width} {display_height} {fps_milli} H264 {rotation} bitrateMode=fixed bitrateKbps={kbps} {name}\n"
+            "TOMA-CAM/2 {code} {display_width} {display_height} {fps_milli} {token} {rotation} bitrateMode=fixed bitrateKbps={kbps}{fallback} {name}\n"
         ),
     }
 }
@@ -291,7 +400,7 @@ pub fn hello_line_v2_bitrate(
 /// flags. A sequência separa quadro único de duplicado e
 /// conta o buraco dos descartados, igual à câmera do
 /// Windows. Na v1 a carga é um JPEG e as flags vão zeradas;
-/// na v2 a carga é uma access unit H.264 Annex B e as flags
+/// na v2 a carga é uma access unit H.265 ou H.264 Annex B e as flags
 /// marcam keyframe e config.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirectFrameHeader {
@@ -644,18 +753,22 @@ impl AdaptiveRate {
     }
 }
 
-/// Escada de bitrate da v2 H.264, em kbps. O celular mantém
+/// Escada de bitrate da v2, H.265 e H.264 iguais, em kbps. O celular mantém
 /// 30 fps e o tamanho codificado; o que desce é o bitrate
 /// do codificador, de 8 Mbps, qualidade alta em 720p e boa
 /// em 1080p, até 1 Mbps, que qualquer Wi-Fi fraco sustenta
 /// com imagem mole mas movimento inteiro. É a diferença
 /// para o JPEG: lá descer banda custava fps e tamanho.
-pub const H264_RATE_KBPS: [u32; 5] = [8000, 5000, 3000, 1800, 1000];
+pub const VIDEO_RATE_KBPS: [u32; 5] = [8000, 5000, 3000, 1800, 1000];
+/// Nome antigo da escada, de quando a v2 era só H.264.
+pub const H264_RATE_KBPS: [u32; 5] = VIDEO_RATE_KBPS;
 /// Começa em 5 Mbps e sobe ao topo com 2 janelas boas, sem
 /// despejar 8 Mbps numa rede ainda não provada.
-pub const H264_RATE_START_LEVEL: usize = 1;
+pub const VIDEO_RATE_START_LEVEL: usize = 1;
+pub const H264_RATE_START_LEVEL: usize = VIDEO_RATE_START_LEVEL;
 /// Fps que a v2 pede sempre, o da apresentação.
-pub const H264_TARGET_FPS: u32 = 30;
+pub const VIDEO_TARGET_FPS: u32 = 30;
+pub const H264_TARGET_FPS: u32 = VIDEO_TARGET_FPS;
 
 /// Controlador de taxa da v2: mede o fps entregue contra os
 /// 30 pedidos. No adaptativo, se o bitrate do nível não
@@ -671,25 +784,25 @@ pub const H264_TARGET_FPS: u32 = 30;
 /// aviso sai com janela boa de 85 por cento ou mais e
 /// nunca troca o modo sozinho.
 #[derive(Clone, Debug)]
-pub struct H264AdaptiveRate {
+pub struct VideoAdaptiveRate {
     inner: WindowController,
     mode: BitrateMode,
     fixed_low_windows: u32,
     fixed_grace_windows: u32,
     fixed_warning: bool,
 }
-impl Default for H264AdaptiveRate {
+impl Default for VideoAdaptiveRate {
     fn default() -> Self {
         Self::new()
     }
 }
-impl H264AdaptiveRate {
+impl VideoAdaptiveRate {
     pub fn new() -> Self {
         Self::with_mode(BitrateMode::Adaptive)
     }
     pub fn with_mode(mode: BitrateMode) -> Self {
         Self {
-            inner: WindowController::new(H264_RATE_START_LEVEL, H264_RATE_KBPS.len() - 1),
+            inner: WindowController::new(VIDEO_RATE_START_LEVEL, VIDEO_RATE_KBPS.len() - 1),
             mode,
             fixed_low_windows: 0,
             fixed_grace_windows: 2,
@@ -718,7 +831,7 @@ impl H264AdaptiveRate {
     pub fn bitrate_kbps(&self) -> u32 {
         match self.mode {
             BitrateMode::Fixed { kbps } => kbps,
-            BitrateMode::Adaptive => H264_RATE_KBPS[self.inner.level],
+            BitrateMode::Adaptive => VIDEO_RATE_KBPS[self.inner.level],
         }
     }
     /// Rede fraca no adaptativo: 1,8 Mbps ou menos, nível 3
@@ -742,7 +855,7 @@ impl H264AdaptiveRate {
             return None;
         }
         self.inner
-            .observe_window(frames, window_ms, H264_TARGET_FPS)
+            .observe_window(frames, window_ms, VIDEO_TARGET_FPS)
     }
     fn observe_fixed_window(&mut self, frames: u32, window_ms: u32) {
         if window_ms == 0 {
@@ -755,7 +868,7 @@ impl H264AdaptiveRate {
         // Entregue em milésimos dos 30 pedidos, igual ao
         // controlador adaptativo.
         let ratio_milli = frames as u64 * 1_000_000 / window_ms as u64 * 1000
-            / (H264_TARGET_FPS as u64 * 1000);
+            / (VIDEO_TARGET_FPS as u64 * 1000);
         if ratio_milli < 700 {
             self.fixed_low_windows += 1;
             if self.fixed_low_windows >= 3 {
@@ -772,6 +885,10 @@ impl H264AdaptiveRate {
     }
 }
 
+/// Nome antigo do controlador, de quando a v2 era só H.264.
+/// H.265 e H.264 usam a mesma escada e o mesmo controlador.
+pub type H264AdaptiveRate = VideoAdaptiveRate;
+
 /// Controle de fluxo dentro da sessão pareada, sem
 /// reparear. O Toma manda a linha `STOP` e o celular libera
 /// a câmera e responde um quadro de controle, flags 4, com
@@ -780,7 +897,13 @@ impl H264AdaptiveRate {
 /// e o celular reabre a câmera e responde controle com
 /// carga `HELLO <displayW> <displayH> <rotation>`, porque
 /// tamanho e rotação podem ter mudado com o celular virado,
-/// e depois volta a mandar access units. A pessoa também
+/// e depois volta a mandar access units. O HELLO pode
+/// trazer o codec novo, token solto `H264` ou `H265` ou
+/// campo `codec=H264` ou `codec=H265`, e o campo
+/// `codecFallback=hevc` quando caiu para H.264; sem codec
+/// no HELLO fica o da apresentação, como no companheiro
+/// atual, e codec diferente reinicia o decodificador no
+/// receptor. A pessoa também
 /// troca o bitrate no celular durante a transmissão e ele
 /// avisa pelo mesmo quadro de controle, carga `BITRATE
 /// adaptive` ou `BITRATE fixed N`, sem reparear e sem
@@ -797,6 +920,15 @@ pub enum DirectControl {
         /// o companheiro manda os campos; sem eles, fica o
         /// modo que já estava na sessão.
         bitrate_mode: Option<BitrateMode>,
+        /// Codec vindo no HELLO de religar, quando o
+        /// companheiro manda o token; sem ele, fica o codec
+        /// que já estava na sessão.
+        codec: Option<DirectCodec>,
+        /// Fallback vindo no HELLO, campo
+        /// `codecFallback=hevc`; sem o campo, o receptor
+        /// mantém o aviso se o codec não mudou e limpa se
+        /// mudou para H.265 ou para H.264 sem o campo.
+        codec_fallback: Option<bool>,
     },
     Bitrate(BitrateMode),
 }
@@ -826,11 +958,16 @@ pub fn parse_control(payload: &[u8]) -> Option<DirectControl> {
     if !(160..=3840).contains(&width) || !(120..=2160).contains(&height) {
         return None;
     }
-    // Campos opcionais de bitrate no fim, mesmos do hello:
-    // bitrateMode=adaptive|fixed e bitrateKbps=N. Token
-    // desconhecido ou repetido é controle quebrado.
+    // Campos opcionais no fim, mesmos do hello:
+    // bitrateMode=adaptive|fixed, bitrateKbps=N, codec novo
+    // como token solto H264 ou H265 ou campo codec=H264 ou
+    // codec=H265, e codecFallback=hevc. Token desconhecido,
+    // codec desconhecido ou campo repetido é controle
+    // quebrado; fallback com H.265 em uso se contradiz.
     let mut mode_token: Option<&str> = None;
     let mut kbps_token: Option<&str> = None;
+    let mut codec: Option<DirectCodec> = None;
+    let mut codec_fallback: Option<bool> = None;
     for token in parts {
         if let Some(value) = token.strip_prefix("bitrateMode=") {
             if mode_token.replace(value).is_some() {
@@ -840,8 +977,39 @@ pub fn parse_control(payload: &[u8]) -> Option<DirectControl> {
             if kbps_token.replace(value).is_some() {
                 return None;
             }
+        } else if let Some(value) = token.strip_prefix("codecFallback=") {
+            if value != "hevc" || codec_fallback.replace(true).is_some() {
+                return None;
+            }
+        } else if let Some(value) = token.strip_prefix("codec=") {
+            let parsed = match value {
+                "MJPEG" => DirectCodec::Mjpeg,
+                "h264" => DirectCodec::H264,
+                "h265" | "hevc" => DirectCodec::H265,
+                _ => DirectCodec::from_video_token(value)?,
+            };
+            if codec.replace(parsed).is_some() {
+                return None;
+            }
+        } else if token == "MJPEG" {
+            if codec.replace(DirectCodec::Mjpeg).is_some() {
+                return None;
+            }
+        } else if let Some(parsed) = DirectCodec::from_video_token(token) {
+            if codec.replace(parsed).is_some() {
+                return None;
+            }
         } else {
             return None;
+        }
+    }
+    if codec_fallback == Some(true) {
+        match codec {
+            // Fallback sem token de codec só pode ser a
+            // queda para H.264 que o campo anuncia.
+            None => codec = Some(DirectCodec::H264),
+            Some(DirectCodec::H264) => {}
+            Some(_) => return None,
         }
     }
     let bitrate_mode = match mode_token {
@@ -855,6 +1023,8 @@ pub fn parse_control(payload: &[u8]) -> Option<DirectControl> {
         height,
         rotation,
         bitrate_mode,
+        codec,
+        codec_fallback,
     })
 }
 
@@ -864,6 +1034,24 @@ pub fn control_idle_payload() -> Vec<u8> {
 
 pub fn control_hello_payload(width: u32, height: u32, rotation: u16) -> Vec<u8> {
     format!("HELLO {width} {height} {rotation}").into_bytes()
+}
+
+/// HELLO de religar com o codec que vai valer, token solto
+/// depois da rotação, e o campo de fallback quando o
+/// celular caiu do H.265 para o H.264.
+pub fn control_hello_payload_codec(
+    width: u32,
+    height: u32,
+    rotation: u16,
+    codec: DirectCodec,
+    codec_fallback: bool,
+) -> Vec<u8> {
+    let fallback = if codec_fallback && codec == DirectCodec::H264 {
+        " codecFallback=hevc"
+    } else {
+        ""
+    };
+    format!("HELLO {width} {height} {rotation} {}{fallback}", codec.token()).into_bytes()
 }
 
 pub fn control_bitrate_payload(mode: BitrateMode) -> Vec<u8> {
@@ -914,6 +1102,21 @@ fn start_code_len(nal: &[u8]) -> usize {
     }
 }
 
+/// Tipos de NAL de uma access unit H.265 Annex B, na ordem.
+/// O cabeçalho da NAL tem 2 bytes e o tipo ocupa os 6 bits
+/// do meio do primeiro: VPS 32, SPS 33, PPS 34, prefixo SEI
+/// 39, IDR 19 e 20, CRA 21, AUD 35.
+pub fn hevc_nal_types(payload: &[u8]) -> Vec<u8> {
+    nal_starts(payload)
+        .iter()
+        .filter_map(|&start| {
+            payload
+                .get(start + start_code_len(&payload[start..]))
+                .map(|byte| (byte >> 1) & 0x3f)
+        })
+        .collect()
+}
+
 /// Flags de uma access unit a partir das NALs dela: IDR,
 /// tipo 5, é keyframe; SPS 7 ou PPS 8 é config. Quem manda
 /// usa para preencher o cabeçalho, quem recebe confere.
@@ -929,11 +1132,37 @@ pub fn h264_flags_for_au(payload: &[u8]) -> u32 {
     flags
 }
 
+/// Flags de uma access unit H.265: BLA, IDR e CRA, tipos 16
+/// a 21, são ponto de acesso aleatório e contam keyframe;
+/// VPS 32, SPS 33 ou PPS 34 é config.
+pub fn hevc_flags_for_au(payload: &[u8]) -> u32 {
+    let mut flags = 0;
+    for nal_type in hevc_nal_types(payload) {
+        match nal_type {
+            16..=21 => flags |= FLAG_KEYFRAME,
+            32 | 33 | 34 => flags |= FLAG_CONFIG,
+            _ => {}
+        }
+    }
+    flags
+}
+
+/// Flags da access unit conforme o codec da sessão. JPEG
+/// não tem NAL e devolve zero.
+pub fn flags_for_au(codec: DirectCodec, payload: &[u8]) -> u32 {
+    match codec {
+        DirectCodec::Mjpeg => 0,
+        DirectCodec::H264 => h264_flags_for_au(payload),
+        DirectCodec::H265 => hevc_flags_for_au(payload),
+    }
+}
+
 /// Separador de access units de um fluxo Annex B contínuo,
-/// para quem codifica em fluxo, como o emissor de prova com
-/// ffmpeg, mandar uma access unit por quadro do protocolo.
+/// H.264 por padrão ou H.265 com `with_codec`, para quem
+/// codifica em fluxo, como o emissor de prova com ffmpeg,
+/// mandar uma access unit por quadro do protocolo.
 /// Alimenta com pedaços de qualquer tamanho e devolve as
-/// access units completas. Fronteira: AUD, tipo 9, abre
+/// access units completas. No H.264, fronteira: AUD, tipo 9, abre
 /// access unit nova; slice que começa no primeiro macroblock
 /// do quadro, first_mb_in_slice zero, abre quadro novo;
 /// depois de uma NAL de vídeo, tipos 1 e 5, qualquer NAL
@@ -942,18 +1171,38 @@ pub fn h264_flags_for_au(payload: &[u8]) -> u32 {
 /// seguinte viajam com ele. Slice de continuação do mesmo
 /// quadro, codificador com sliced threads como o x264 de
 /// latência zero, fica na mesma access unit: sem isso cada
-/// slice virava um quadro falso e o fps triplicava.
-#[derive(Default)]
+/// slice virava um quadro falso e o fps triplicava. No
+/// H.265 a fronteira é a mesma ideia com os tipos dele:
+/// AUD 35 abre access unit nova; depois de uma NAL de vídeo,
+/// tipos 0 a 31, VPS, SPS, PPS e prefixo SEI pertencem à
+/// próxima, e slice com first_slice_segment_in_pic_flag
+/// ligado abre quadro novo, continuação fica na mesma.
 pub struct AnnexBAuSplitter {
+    codec: DirectCodec,
     /// Resto ainda sem start code seguinte, uma NAL parcial.
     pending: Vec<u8>,
     current: Vec<u8>,
     current_has_vcl: bool,
 }
 
+impl Default for AnnexBAuSplitter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AnnexBAuSplitter {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_codec(DirectCodec::H264)
+    }
+
+    pub fn with_codec(codec: DirectCodec) -> Self {
+        Self {
+            codec,
+            pending: Vec::new(),
+            current: Vec::new(),
+            current_has_vcl: false,
+        }
     }
 
     pub fn feed(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
@@ -1006,17 +1255,34 @@ impl AnnexBAuSplitter {
     }
 
     fn push_nal(&mut self, nal: &[u8]) -> Option<Vec<u8>> {
-        let nal_type = nal
-            .get(start_code_len(nal))
-            .map(|byte| byte & 0x1f)
-            .unwrap_or(0);
-        let is_vcl = nal_type == 1 || nal_type == 5;
-        let boundary = !self.current.is_empty()
-            && (nal_type == 9
-                || (self.current_has_vcl
-                    && nal_type != 10
-                    && nal_type != 11
-                    && (!is_vcl || first_mb_in_slice(nal) == Some(0))));
+        let header = nal.get(start_code_len(nal)).copied().unwrap_or(0);
+        let (is_vcl, boundary) = if self.codec == DirectCodec::H265 {
+            let nal_type = (header >> 1) & 0x3f;
+            let is_vcl = nal_type <= 31;
+            // Depois do vídeo, o que abre quadro novo é AUD,
+            // configuração e prefixo SEI do próximo, ou slice
+            // inicial. Sufixo SEI 40, fim de sequência 36,
+            // fim de fluxo 37 e filler 38 ficam na atual.
+            let opens_next = matches!(nal_type, 32 | 33 | 34 | 35 | 39)
+                || (is_vcl && hevc_first_slice(nal));
+            (
+                is_vcl,
+                !self.current.is_empty()
+                    && (nal_type == 35 || (self.current_has_vcl && opens_next)),
+            )
+        } else {
+            let nal_type = header & 0x1f;
+            let is_vcl = nal_type == 1 || nal_type == 5;
+            (
+                is_vcl,
+                !self.current.is_empty()
+                    && (nal_type == 9
+                        || (self.current_has_vcl
+                            && nal_type != 10
+                            && nal_type != 11
+                            && (!is_vcl || first_mb_in_slice(nal) == Some(0)))),
+            )
+        };
         let finished = if boundary {
             self.current_has_vcl = false;
             Some(std::mem::take(&mut self.current))
@@ -1029,6 +1295,15 @@ impl AnnexBAuSplitter {
         self.current.extend_from_slice(nal);
         finished
     }
+}
+
+/// first_slice_segment_in_pic_flag do H.265: primeiro bit
+/// depois do cabeçalho de 2 bytes da NAL. Ligado é a
+/// primeira slice do quadro; desligado é continuação.
+fn hevc_first_slice(nal: &[u8]) -> bool {
+    nal.get(start_code_len(nal) + 2)
+        .map(|byte| byte & 0x80 != 0)
+        .unwrap_or(false)
 }
 
 /// first_mb_in_slice do cabeçalho da slice, primeiro campo
@@ -1071,6 +1346,176 @@ fn first_mb_in_slice(nal: &[u8]) -> Option<u32> {
         }
     }
     Some(value - 1)
+}
+
+
+/// Buffer de jitter da publicação, depois do decodificador.
+///
+/// Access unit H.265 ou H.264 nunca é descartada antes do
+/// decodificador: descartar no meio da cadeia quebra a
+/// imagem até o próximo keyframe. Quem estabiliza o ritmo é
+/// este estágio, sobre quadros já decodificados, a caminho
+/// do FrameSlot que prévia e bomba de gravação leem.
+///
+/// Cada quadro entra com o carimbo de captura do celular e
+/// a hora de chegada no receptor, e sai na hora marcada
+/// pelo carimbo: o primeiro quadro ancora a linha do tempo
+/// com um atraso alvo de cerca de 2 a 3 quadros, teto de
+/// 100 ms, e os seguintes saem espaçados pelo carimbo, não
+/// pela chegada irregular da rede. Quadro velho vencido na
+/// fila, ou que sobra numa rajada além do teto da fila, é
+/// descartado e contado em `dropped`, nunca fingido como
+/// entregue. Quadro atrasado depois de um buraco da rede
+/// reancora a linha do tempo e sai na hora: descartar ele
+/// também só alongaria o engasgo. Duplicado de verdade continua sendo
+/// contado na bomba de gravação, quando ela repete o mesmo
+/// quadro publicado; aqui nenhum quadro é repetido.
+#[derive(Clone, Debug)]
+pub struct JitterPlayout {
+    interval_us: i64,
+    target_delay_us: i64,
+    anchor_capture_us: Option<i64>,
+    anchor_playout_us: i64,
+    last_capture_us: Option<i64>,
+    queue: std::collections::VecDeque<(u64, i64, i64)>,
+    pub dropped: u64,
+    pub played: u64,
+}
+
+/// Teto da fila de publicação: rajada maior que isto perde
+/// os quadros mais velhos em vez de acumular atraso.
+pub const JITTER_MAX_QUEUE: usize = 6;
+
+impl JitterPlayout {
+    pub fn new(fps_milli: u32) -> Self {
+        let fps_milli = fps_milli.clamp(1_000, 120_000) as i64;
+        let interval_us = 1_000_000_000 / fps_milli;
+        // Cerca de 2,5 quadros de atraso alvo, teto de
+        // 100 ms para fps baixo não atrasar a prévia demais.
+        let target_delay_us = (interval_us * 5 / 2).min(100_000);
+        Self {
+            interval_us,
+            target_delay_us,
+            anchor_capture_us: None,
+            anchor_playout_us: 0,
+            last_capture_us: None,
+            queue: std::collections::VecDeque::new(),
+            dropped: 0,
+            played: 0,
+        }
+    }
+
+    pub fn interval_us(&self) -> i64 {
+        self.interval_us
+    }
+
+    pub fn target_delay_us(&self) -> i64 {
+        self.target_delay_us
+    }
+
+    pub fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn is_queued(&self, seq: u64) -> bool {
+        self.queue.iter().any(|(queued, _, _)| *queued == seq)
+    }
+
+    /// Hora marcada do próximo quadro, para quem publica
+    /// dormir até lá em vez de acordar em relógio fixo.
+    pub fn next_due_us(&self) -> Option<i64> {
+        self.queue.front().map(|(_, _, due)| *due)
+    }
+
+    /// Entra quadro decodificado. `capture_us` é o carimbo
+    /// do celular, `arrival_us` a chegada no receptor, os
+    /// dois em microssegundos nos relógios de cada um; só
+    /// diferenças importam.
+    pub fn push(&mut self, seq: u64, capture_us: i64, arrival_us: i64) {
+        // Carimbo que volta ou salta demais é sessão nova,
+        // relógio do celular trocado ou START: reancora sem
+        // contar a fila velha como entregue.
+        if let Some(last) = self.last_capture_us {
+            if capture_us < last - self.interval_us
+                || capture_us > last + 1_000_000
+            {
+                self.dropped += self.queue.len() as u64;
+                self.queue.clear();
+                self.anchor_capture_us = None;
+            }
+        }
+        self.last_capture_us = Some(capture_us);
+        let anchor_capture = match self.anchor_capture_us {
+            Some(anchor) => anchor,
+            None => {
+                self.anchor_capture_us = Some(capture_us);
+                self.anchor_playout_us = arrival_us + self.target_delay_us;
+                capture_us
+            }
+        };
+        let mut due = self.anchor_playout_us + (capture_us - anchor_capture);
+        if due < arrival_us - self.interval_us / 2 {
+            // Buraco da rede maior que o buffer: o quadro
+            // novo sai na hora e a linha do tempo anda junto,
+            // os próximos voltam a sair espaçados. Quem já
+            // esperava vencido na fila é o quadro velho e é
+            // ele que conta descartado, não o mais novo.
+            while let Some((_, _, queued_due)) = self.queue.front() {
+                if *queued_due < arrival_us - self.interval_us {
+                    self.queue.pop_front();
+                    self.dropped += 1;
+                } else {
+                    break;
+                }
+            }
+            let shift = arrival_us - due;
+            self.anchor_playout_us += shift;
+            for (_, _, queued_due) in self.queue.iter_mut() {
+                *queued_due += shift;
+            }
+            due = arrival_us;
+        }
+        self.queue.push_back((seq, capture_us, due));
+        while self.queue.len() > JITTER_MAX_QUEUE {
+            self.queue.pop_front();
+            self.dropped += 1;
+        }
+    }
+
+    /// Quadro que já pode publicar na hora dada, se houver.
+    /// Se a publicação atrasou mais de um intervalo, os
+    /// quadros vencidos do meio são descartados como velhos
+    /// e sai o mais novo vencido, sem rajada de quadros
+    /// atrasados um atrás do outro.
+    pub fn pop_due(&mut self, now_us: i64) -> Option<u64> {
+        let (_, _, due) = *self.queue.front()?;
+        if due > now_us {
+            return None;
+        }
+        while self.queue.len() > 1 {
+            let (_, _, next_due) = self.queue[1];
+            if next_due <= now_us - self.interval_us {
+                self.queue.pop_front();
+                self.dropped += 1;
+            } else {
+                break;
+            }
+        }
+        let (seq, _, _) = self.queue.pop_front()?;
+        self.played += 1;
+        Some(seq)
+    }
+
+    /// Fim da sessão: sai o quadro mais novo guardado e o
+    /// resto conta descartado, sem publicar rajada velha
+    /// depois que a sessão acabou.
+    pub fn flush_newest(&mut self) -> Option<u64> {
+        let (seq, _, _) = self.queue.pop_back()?;
+        self.dropped += self.queue.len() as u64;
+        self.queue.clear();
+        self.played += 1;
+        Some(seq)
+    }
 }
 
 /// Filtro do ffmpeg que leva o quadro codificado ao tamanho
@@ -1197,6 +1642,7 @@ mod v2_tests {
         let hello = parse_hello("TOMA-CAM/2 234567 720 1280 30000 H264 90 Galaxy S25+\n")
             .expect("apresentação v2 válida");
         assert_eq!(hello.codec, DirectCodec::H264);
+        assert!(!hello.codec_fallback);
         assert_eq!((hello.width, hello.height, hello.rotation), (720, 1280, 90));
         assert_eq!(hello.name, "Galaxy S25+");
         assert_eq!(
@@ -1238,7 +1684,7 @@ mod v2_tests {
         assert_eq!(parse_control(&control_idle_payload()), Some(DirectControl::Idle));
         assert_eq!(
             parse_control(&control_hello_payload(720, 1280, 270)),
-            Some(DirectControl::Hello { width: 720, height: 1280, rotation: 270, bitrate_mode: None })
+            Some(DirectControl::Hello { width: 720, height: 1280, rotation: 270, bitrate_mode: None, codec: None, codec_fallback: None })
         );
         assert_eq!(
             parse_control(b"HELLO 1280 720 0 bitrateMode=fixed bitrateKbps=6000"),
@@ -1247,6 +1693,8 @@ mod v2_tests {
                 height: 720,
                 rotation: 0,
                 bitrate_mode: Some(BitrateMode::Fixed { kbps: 6000 }),
+                codec: None,
+                codec_fallback: None,
             })
         );
         assert!(parse_control(b"HELLO 720 1280 45").is_none());
@@ -1545,5 +1993,327 @@ mod v2_tests {
         assert!(display_filter(720, 1280, 90).starts_with("transpose=1,scale=720:1280:"));
         assert!(display_filter(720, 1280, 270).starts_with("transpose=2,scale=720:1280:"));
         assert!(display_filter(1280, 720, 180).starts_with("hflip,vflip,scale=1280:720:"));
+    }
+
+    #[test]
+    fn apresentacao_v2_h265_e_fallback_hevc() {
+        // H.265 em uso, sem fallback.
+        let hello = parse_hello("TOMA-CAM/2 234567 1280 720 30000 H265 0 Galaxy S25+\n")
+            .expect("apresentação H.265 válida");
+        assert_eq!(hello.codec, DirectCodec::H265);
+        assert!(!hello.codec_fallback);
+        assert_eq!(hello.codec.label(), "H.265");
+        assert!(hello.codec.is_video_codec());
+        assert_eq!(hello.codec.ffmpeg_format(), Some("hevc"));
+        assert_eq!(DirectCodec::H264.label(), "H.264");
+        assert_eq!(DirectCodec::H264.ffmpeg_format(), Some("h264"));
+        assert_eq!(DirectCodec::Mjpeg.label(), "JPEG");
+        assert!(!DirectCodec::Mjpeg.is_video_codec());
+        assert_eq!(DirectCodec::Mjpeg.ffmpeg_format(), None);
+
+        // Caiu para H.264 porque o HEVC não passou no teste:
+        // campo antes do nome, nome com espaços intacto.
+        let hello = parse_hello(
+            "TOMA-CAM/2 234567 720 1280 30000 H264 90 bitrateMode=fixed bitrateKbps=8000 codecFallback=hevc Galaxy S25+\n",
+        )
+        .unwrap();
+        assert_eq!(hello.codec, DirectCodec::H264);
+        assert!(hello.codec_fallback);
+        assert_eq!(hello.bitrate_mode, BitrateMode::Fixed { kbps: 8000 });
+        assert_eq!(hello.name, "Galaxy S25+", "campo não vaza para o nome");
+
+        // Ida e volta pelas linhas montadas, os dois codecs.
+        for (codec, fallback) in [
+            (DirectCodec::H265, false),
+            (DirectCodec::H264, false),
+            (DirectCodec::H264, true),
+        ] {
+            let line = hello_line_v2_codec(
+                "234567",
+                1280,
+                720,
+                30000,
+                codec,
+                0,
+                BitrateMode::Adaptive,
+                fallback,
+                "Galaxy S25+",
+            );
+            let hello = parse_hello(&line).unwrap();
+            assert_eq!((hello.codec, hello.codec_fallback), (codec, fallback), "{line}");
+            assert_eq!(hello.name, "Galaxy S25+");
+        }
+
+        // Rejeições: codec desconhecido, fallback com H.265
+        // em uso, valor de fallback errado e campo repetido.
+        for line in [
+            "TOMA-CAM/2 234567 1280 720 30000 VP9 0 Galaxy S25+",
+            "TOMA-CAM/2 234567 1280 720 30000 MJPEG 0 Galaxy S25+",
+            "TOMA-CAM/2 234567 1280 720 30000 H265 0 codecFallback=hevc Galaxy S25+",
+            "TOMA-CAM/2 234567 1280 720 30000 H264 0 codecFallback=h264 Galaxy S25+",
+            "TOMA-CAM/2 234567 1280 720 30000 H264 0 codecFallback= Galaxy S25+",
+            "TOMA-CAM/2 234567 1280 720 30000 H264 0 codecFallback=hevc codecFallback=hevc Galaxy S25+",
+            "TOMA-CAM/2 234567 1280 720 30000 H265 45 Galaxy S25+",
+            "TOMA-CAM/1 234567 1280 720 30000 H265 Galaxy S25+",
+        ] {
+            assert!(parse_hello(line).is_none(), "{line}");
+        }
+        // Companheiro atual, sem campo nenhum, segue entrando.
+        let hello = parse_hello("TOMA-CAM/2 234567 1280 720 30000 H264 0 Galaxy S25+").unwrap();
+        assert_eq!((hello.codec, hello.codec_fallback), (DirectCodec::H264, false));
+    }
+
+    #[test]
+    fn controle_hello_com_codec_novo() {
+        // Sem codec, companheiro atual: fica o da sessão.
+        assert_eq!(
+            parse_control(b"HELLO 1280 720 0"),
+            Some(DirectControl::Hello {
+                width: 1280,
+                height: 720,
+                rotation: 0,
+                bitrate_mode: None,
+                codec: None,
+                codec_fallback: None,
+            })
+        );
+        // Token solto e campo codec=, os dois codecs.
+        for (payload, codec) in [
+            (&b"HELLO 1280 720 0 H265"[..], DirectCodec::H265),
+            (b"HELLO 1280 720 0 H264", DirectCodec::H264),
+            (b"HELLO 720 1280 90 codec=H265", DirectCodec::H265),
+            (b"HELLO 720 1280 90 codec=hevc", DirectCodec::H265),
+            (b"HELLO 720 1280 90 codec=H264 bitrateMode=fixed bitrateKbps=6000", DirectCodec::H264),
+        ] {
+            match parse_control(payload) {
+                Some(DirectControl::Hello { codec: got, .. }) => assert_eq!(got, Some(codec)),
+                other => panic!("HELLO com codec quebrou: {other:?}"),
+            }
+        }
+        // Fallback no HELLO, com e sem token de codec.
+        for payload in [
+            &b"HELLO 1280 720 0 H264 codecFallback=hevc"[..],
+            b"HELLO 1280 720 0 codecFallback=hevc",
+        ] {
+            match parse_control(payload) {
+                Some(DirectControl::Hello { codec, codec_fallback, .. }) => {
+                    assert_eq!(codec, Some(DirectCodec::H264));
+                    assert_eq!(codec_fallback, Some(true));
+                }
+                other => panic!("HELLO com fallback quebrou: {other:?}"),
+            }
+        }
+        // Ida e volta pela carga montada.
+        assert_eq!(
+            parse_control(&control_hello_payload_codec(720, 1280, 90, DirectCodec::H265, false)),
+            Some(DirectControl::Hello {
+                width: 720,
+                height: 1280,
+                rotation: 90,
+                bitrate_mode: None,
+                codec: Some(DirectCodec::H265),
+                codec_fallback: None,
+            })
+        );
+        // Rejeições: codec desconhecido, repetido, fallback
+        // contradizendo H.265 e token solto desconhecido.
+        for payload in [
+            &b"HELLO 1280 720 0 VP9"[..],
+            b"HELLO 1280 720 0 codec=vp9",
+            b"HELLO 1280 720 0 H264 H265",
+            b"HELLO 1280 720 0 H265 codecFallback=hevc",
+            b"HELLO 1280 720 0 codecFallback=h264",
+            b"HELLO 1280 720 0 turbo",
+        ] {
+            assert!(parse_control(payload).is_none(), "{payload:?}");
+        }
+    }
+
+    fn hevc_nal(nal_type: u8, body: &[u8]) -> Vec<u8> {
+        // Cabeçalho de 2 bytes: forbidden zero, tipo nos 6
+        // bits seguintes, camada e temporal zerados.
+        let mut out = vec![0, 0, 0, 1, nal_type << 1, 1];
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn annexb_h265_flags_e_separador() {
+        let vps = hevc_nal(32, &[1]);
+        let sps = hevc_nal(33, &[2]);
+        let pps = hevc_nal(34, &[3]);
+        let sei = hevc_nal(39, &[4]);
+        let idr = hevc_nal(20, &[0x80, 9]);
+        let cra = hevc_nal(21, &[0x80, 9]);
+        let trail = hevc_nal(1, &[0x80, 7]);
+        let mut au_idr = vps.clone();
+        au_idr.extend(&sps);
+        au_idr.extend(&pps);
+        au_idr.extend(&sei);
+        au_idr.extend(&idr);
+        assert_eq!(hevc_nal_types(&au_idr), vec![32, 33, 34, 39, 20]);
+        assert_eq!(hevc_flags_for_au(&au_idr), FLAG_KEYFRAME | FLAG_CONFIG);
+        assert_eq!(flags_for_au(DirectCodec::H265, &au_idr), FLAG_KEYFRAME | FLAG_CONFIG);
+        assert_eq!(hevc_flags_for_au(&cra), FLAG_KEYFRAME);
+        assert_eq!(hevc_flags_for_au(&trail), 0);
+        let mut config = vps.clone();
+        config.extend(&sps);
+        config.extend(&pps);
+        assert_eq!(hevc_flags_for_au(&config), FLAG_CONFIG);
+
+        // Fluxo contínuo do x265: configuração e SEI colam no
+        // quadro seguinte, slice de continuação fica na mesma
+        // access unit, AUD abre a próxima.
+        let continuation = hevc_nal(1, &[0x00, 8]);
+        let aud = hevc_nal(35, &[0x50]);
+        let mut stream = au_idr.clone();
+        stream.extend(&trail);
+        stream.extend(&continuation);
+        stream.extend(&vps);
+        stream.extend(&sps);
+        stream.extend(&pps);
+        stream.extend(&cra);
+        stream.extend(&aud);
+        stream.extend(&trail);
+        let mut splitter = AnnexBAuSplitter::with_codec(DirectCodec::H265);
+        let mut aus = Vec::new();
+        for chunk in stream.chunks(3) {
+            aus.extend(splitter.feed(chunk));
+        }
+        aus.extend(splitter.flush());
+        assert_eq!(aus.len(), 4);
+        assert_eq!(aus[0], au_idr);
+        let mut second = trail.clone();
+        second.extend(&continuation);
+        assert_eq!(aus[1], second, "continuação não vira quadro falso");
+        let mut third = vps;
+        third.extend(&sps);
+        third.extend(&pps);
+        third.extend(&cra);
+        assert_eq!(aus[2], third);
+        let mut fourth = aud;
+        fourth.extend(&trail);
+        assert_eq!(aus[3], fourth);
+    }
+}
+
+#[cfg(test)]
+mod jitter_tests {
+    use super::*;
+
+    fn p95_abs_deviation_ms(times_us: &[i64], interval_us: i64) -> f64 {
+        let mut devs: Vec<f64> = times_us
+            .windows(2)
+            .map(|w| ((w[1] - w[0]) - interval_us).abs() as f64 / 1000.0)
+            .collect();
+        devs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let idx = ((devs.len() as f64 * 0.95).ceil() as usize).saturating_sub(1);
+        devs[idx.min(devs.len() - 1)]
+    }
+
+    fn stddev_interval_ms(times_us: &[i64]) -> f64 {
+        let intervals: Vec<f64> = times_us
+            .windows(2)
+            .map(|w| (w[1] - w[0]) as f64 / 1000.0)
+            .collect();
+        let mean = intervals.iter().sum::<f64>() / intervals.len() as f64;
+        let var = intervals
+            .iter()
+            .map(|v| (v - mean) * (v - mean))
+            .sum::<f64>()
+            / intervals.len() as f64;
+        var.sqrt()
+    }
+
+    /// Chegada irregular simulada: captura a 30 fps, rede com
+    /// atraso base de 20 ms mais variação determinística de
+    /// 0 a 55 ms, rajadas e buracos, ordem preservada como no
+    /// TCP. Antes é publicar na chegada; depois é o buffer
+    /// de jitter publicando pelo carimbo. Os números saem no
+    /// relatório e aqui viram asserção.
+    #[test]
+    fn jitter_estabiliza_intervalo_com_chegada_irregular() {
+        let interval = 33_333i64;
+        let frames = 300u64;
+        let mut arrivals: Vec<i64> = Vec::new();
+        let mut last_arrival = 0i64;
+        let mut state = 0x2545_f491u64;
+        for seq in 0..frames {
+            // LCG determinístico, mesma prova em toda máquina.
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let jitter_ms = ((state >> 33) % 56) as i64;
+            let capture = seq as i64 * interval;
+            let arrival = (capture + 20_000 + jitter_ms * 1_000).max(last_arrival + 500);
+            last_arrival = arrival;
+            arrivals.push(arrival);
+        }
+        let before_p95 = p95_abs_deviation_ms(&arrivals, interval);
+        let before_std = stddev_interval_ms(&arrivals);
+
+        let mut playout = JitterPlayout::new(30_000);
+        assert_eq!(playout.interval_us(), interval);
+        assert_eq!(playout.target_delay_us(), 83_332);
+        let mut published: Vec<i64> = Vec::new();
+        let mut next_push = 0usize;
+        let end = arrivals[frames as usize - 1] + 500_000;
+        let mut now = 0i64;
+        while now <= end && published.len() < frames as usize {
+            while next_push < frames as usize && arrivals[next_push] <= now {
+                playout.push(
+                    next_push as u64,
+                    next_push as i64 * interval,
+                    arrivals[next_push],
+                );
+                next_push += 1;
+            }
+            while playout.pop_due(now).is_some() {
+                published.push(now);
+            }
+            now += 1_000;
+        }
+        let after_p95 = p95_abs_deviation_ms(&published, interval);
+        let after_std = stddev_interval_ms(&published);
+        eprintln!(
+            "jitter simulado 30 fps: antes p95 {before_p95:.1} ms desvio {before_std:.1} ms; depois p95 {after_p95:.1} ms desvio {after_std:.1} ms; publicados {} descartados {}",
+            published.len(),
+            playout.dropped
+        );
+        assert!(before_p95 > 15.0, "chegada tinha que ser irregular: {before_p95}");
+        assert!(after_p95 < 3.0, "p95 depois: {after_p95}");
+        assert!(after_std < before_std / 4.0, "desvio {after_std} contra {before_std}");
+        assert_eq!(published.len() as u64 + playout.dropped, frames);
+        assert!(playout.dropped <= 3, "descartados: {}", playout.dropped);
+    }
+
+    #[test]
+    fn jitter_descarta_velho_e_reancora_depois_de_buraco() {
+        let mut playout = JitterPlayout::new(30_000);
+        // Rajada: dez quadros chegam juntos, fila tem teto e
+        // os velhos contam descartados.
+        for seq in 0..10u64 {
+            playout.push(seq, seq as i64 * 33_333, 10_000);
+        }
+        assert_eq!(playout.queued(), JITTER_MAX_QUEUE);
+        assert_eq!(playout.dropped, 4);
+        // Publicação atrasada meio segundo: sai o mais novo
+        // vencido, os do meio contam descartados, sem rajada.
+        let seq = playout.pop_due(600_000).expect("quadro vencido");
+        assert_eq!(seq, 9);
+        assert_eq!(playout.dropped, 9);
+        // Buraco da rede: próximo quadro chega 1 s depois do
+        // carimbo esperado, sai na hora reancorando.
+        playout.push(10, 333_330, 1_500_000);
+        assert_eq!(playout.pop_due(1_500_000), Some(10));
+        playout.push(11, 366_663, 1_510_000);
+        assert_eq!(playout.pop_due(1_533_332), None);
+        assert_eq!(playout.pop_due(1_533_333), Some(11));
+        // Carimbo que volta é sessão nova: fila velha conta
+        // descartada e a linha do tempo reancora.
+        playout.push(12, 399_996, 1_540_000);
+        playout.push(13, 0, 1_600_000);
+        assert_eq!(playout.dropped, 10);
+        assert_eq!(playout.pop_due(1_683_332), Some(13));
     }
 }

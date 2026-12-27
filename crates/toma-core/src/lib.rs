@@ -9,8 +9,14 @@
 
 /// Taxa nativa do Tank-G. Não trocar por 48 kHz.
 pub mod direct_camera;
+pub mod pitch;
 pub mod tuner;
 pub mod voice;
+pub use pitch::{
+    clamp_pitch_cents, clamp_pitch_semitones, pitch_is_off, pitch_latency_ms, pitch_ratio,
+    PitchShifter, PITCH_LATENCY_SAMPLES, PITCH_MAX_CENTS, PITCH_MAX_SEMITONES, PITCH_MIN_CENTS,
+    PITCH_MIN_SEMITONES,
+};
 pub use voice::{
     clamp_voice_clarity_amount, VoiceClarity, VoiceClarityModel, VOICE_CLARITY_DEFAULT_AMOUNT,
     VOICE_CLARITY_FRAME, VOICE_CLARITY_LATENCY_MS, VOICE_CLARITY_LATENCY_SAMPLES,
@@ -490,7 +496,7 @@ pub fn validate_file_stem(name: &str) -> Result<String, &'static str> {
 // ---------- Atualização pelo GitHub ----------
 
 /// Versão atual do Toma, igual em Cargo, manifestos e tela.
-pub const VERSION: &str = "1.5.1";
+pub const VERSION: &str = "1.5.2";
 
 /// Compara versões no formato x.y.z, com ou sem v na frente.
 /// Devolve None se alguma não tiver números legíveis.

@@ -23,7 +23,8 @@ mod windows;
 
 use gpui::{
     canvas, div, point, prelude::*, px, rgb, size, AnyElement, App, Application, Bounds, Context,
-    Div, Entity, FontWeight, RenderImage, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    ClipboardItem, CursorStyle, Div, Entity, FocusHandle, FontWeight, RenderImage,
+    TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use i18n::t;
 use std::path::PathBuf;
@@ -71,9 +72,51 @@ fn log_line(message: &str) {
     }
 }
 
+/// Motivo de saída registrado antes de encerrar, para o log
+/// final dizer por que o Toma fechou e nunca fechar calado:
+/// fechamento normal, sair pela bandeja, janela destruída,
+/// segunda instância ou pânico no laço principal.
+static MOTIVO_SAIDA: Mutex<Option<&'static str>> = Mutex::new(None);
+
+fn marcar_motivo_saida(motivo: &'static str) {
+    if let Ok(mut guard) = MOTIVO_SAIDA.lock() {
+        if guard.is_none() {
+            *guard = Some(motivo);
+        }
+    }
+    log_line(&format!("saída: {motivo}"));
+}
+
+fn motivo_saida() -> &'static str {
+    MOTIVO_SAIDA
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        .unwrap_or("laço principal terminou sem motivo registrado")
+}
+
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
-        log_line(&format!("pânico: {info}"));
+        let thread = std::thread::current();
+        let nome = thread.name().unwrap_or("(sem nome)");
+        let local = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "local desconhecido".to_string());
+        let mensagem = if let Some(texto) = info.payload().downcast_ref::<&str>() {
+            texto.to_string()
+        } else if let Some(texto) = info.payload().downcast_ref::<String>() {
+            texto.clone()
+        } else {
+            "pânico sem mensagem".to_string()
+        };
+        // Backtrace forçado mesmo sem RUST_BACKTRACE: no
+        // notebook é a única prova de onde quebrou. Símbolos
+        // podem vir reduzidos no release com strip.
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        log_line(&format!(
+            "pânico na thread {nome} em {local}: {mensagem}\nbacktrace:\n{backtrace}"
+        ));
     }));
 }
 
@@ -145,7 +188,22 @@ impl PreviewShared {
 fn spawn_preview_thread(shared: Arc<PreviewShared>) {
     std::thread::Builder::new()
         .name("toma-previa".to_string())
-        .spawn(move || {
+        .spawn(move || loop {
+            // Pânico na prévia reinicia a thread com log, não
+            // mata a prévia calada nem derruba o processo.
+            let shared_loop = Arc::clone(&shared);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                preview_loop(shared_loop)
+            }));
+            if result.is_err() {
+                log_line("pânico capturado na thread da prévia, reiniciando a prévia");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        })
+        .ok();
+}
+
+fn preview_loop(shared: Arc<PreviewShared>) {
             let mut last_seq: u64 = 0;
             let mut delivered_at: Option<(u64, std::time::Instant)> = None;
             let mut shown: u64 = 0;
@@ -226,8 +284,6 @@ fn spawn_preview_thread(shared: Arc<PreviewShared>) {
                     }
                 }
             }
-        })
-        .ok();
 }
 
 /// Prévia desenhada na entidade principal, estrutura provada
@@ -626,6 +682,14 @@ struct Toma {
     split_format: usize,
     split_folder: String,
     text_focus: usize,
+    /// Foco real do GPUI: sem isto o on_key_down da raiz
+    /// nunca recebe tecla, porque o despacho segue o
+    /// elemento focado e nada era focável. A raiz guarda o
+    /// foco e os campos clicados chamam window.focus aqui.
+    focus_handle: FocusHandle,
+    /// Cursor e âncora de seleção do campo ativo, em bytes.
+    text_cursor: usize,
+    text_anchor: Option<usize>,
     devices_loaded: bool,
     file_naming: usize,
     shortcut_record: usize,
@@ -634,18 +698,41 @@ struct Toma {
     launch_with_windows: bool,
     update: Arc<update::UpdateShared>,
     update_phase_seen: String,
+    /// Atualização automática guardada: confere ao abrir e
+    /// baixa sozinha, instala ao fechar ou com um toque,
+    /// nunca no meio de uma gravação.
+    auto_update: bool,
+    /// Instalador da atualização já aberto nesta sessão,
+    /// para fechar e parar gravação não abrirem duas vezes.
+    update_install_started: bool,
+    /// Atualização pronta chegou gravando e espera parar.
+    update_waiting_recording: bool,
     tank_capture: Option<audio_win::LiveCapture>,
     mic_capture: Option<audio_win::LiveCapture>,
     broadcast_capture: Option<audio_win::LiveCapture>,
     camera: Option<video_win::LiveCamera>,
-    /// Receptor da câmera direta. Ligado só a pedido, pelo
-    /// botão Parear celular: abrir o Toma não escuta a rede
-    /// nem chama o celular.
+    /// Receptor da câmera direta. Sem manter pareamento,
+    /// ligado só a pedido pelo botão Parear celular: abrir o
+    /// Toma não escuta a rede nem chama o celular. Com manter
+    /// pareamento ligado, já escuta ao abrir com o código
+    /// guardado, sem ligar a câmera do celular até ele
+    /// conectar por conta própria.
     direct_receiver: Option<direct_camera::DirectCameraReceiver>,
     direct_pairing_open: bool,
-    /// A fonte de vídeo escolhida é a câmera direta. Guardado
-    /// entre aberturas; o código de pareamento não, ele gira.
+    /// A fonte de vídeo escolhida é a câmera direta, guardado
+    /// entre aberturas.
     direct_selected: bool,
+    /// Manter pareamento com o celular, código e nome
+    /// guardados na config. O código nunca vai para o log.
+    direct_keep_pairing: bool,
+    direct_saved_code: Option<String>,
+    direct_saved_name: Option<String>,
+    /// Receptor escutando ao abrir pelo pareamento guardado:
+    /// a primeira conexão é aceita e vira a fonte, sem QR
+    /// novo. Desligar a câmera ou esquecer o aparelho tira
+    /// isto, para reconexão automática não religar sozinha
+    /// o que a pessoa desligou.
+    direct_auto_accept: bool,
     /// Último estado visto da câmera direta, para avisar uma
     /// vez por conexão, queda e reconexão.
     direct_seen: String,
@@ -708,6 +795,11 @@ struct Toma {
     voice_clarity: bool,
     voice_clarity_amount: f32,
     voice_clarity_model: usize,
+    /// Compensação de afinação do Tank-G, só na mistura e
+    /// no retorno. Zero é desligado e a faixa separada
+    /// continua fiel em qualquer valor.
+    tank_pitch_semitones: f32,
+    tank_pitch_cents: i32,
     save_settings: bool,
     monitor_output: Option<audio_win::MonitorOutput>,
     /// Abertura do retorno em andamento fora da interface.
@@ -747,6 +839,10 @@ struct Toma {
     encoder_ok: Arc<Mutex<[Option<bool>; 8]>>,
     rec_fps: u32,
     quit_requested: bool,
+    /// O tratador de fechar a janela já foi registrado uma
+    /// vez; registrar a cada desenho trocava o callback no
+    /// meio do caminho de fechamento.
+    should_close_registered: bool,
     tray_rebuild: bool,
     fullscreen_pending: bool,
     probe_cache: std::collections::HashMap<String, (String, String)>,
@@ -989,6 +1085,9 @@ struct Config {
     voice_clarity: bool,
     voice_clarity_amount: f32,
     voice_clarity_model: usize,
+    tank_pitch_semitones: f32,
+    tank_pitch_cents: i32,
+    auto_update: bool,
     library_clarity_two_pass: bool,
     split_format: usize,
     split_folder: String,
@@ -1003,6 +1102,13 @@ struct Config {
     broadcast_camera: bool,
     camera_on_launch: bool,
     direct_camera: bool,
+    /// Manter pareamento com o celular: código e nome do
+    /// aparelho guardados entre aberturas e receptor já
+    /// escutando ao abrir. Desligado, nada fica guardado e
+    /// o código gira a cada pareamento, como antes.
+    direct_keep_pairing: bool,
+    direct_pairing_code: Option<String>,
+    direct_pairing_name: Option<String>,
     tuner_a4: i32,
     tuner_mode: usize,
     tuner_string: i32,
@@ -1035,6 +1141,9 @@ impl Default for Config {
             voice_clarity: true,
             voice_clarity_amount: toma_core::VOICE_CLARITY_DEFAULT_AMOUNT,
             voice_clarity_model: 0,
+            tank_pitch_semitones: 0.0,
+            tank_pitch_cents: 0,
+            auto_update: false,
             library_clarity_two_pass: false,
             split_format: 0,
             split_folder: String::new(),
@@ -1049,6 +1158,9 @@ impl Default for Config {
             broadcast_camera: false,
             camera_on_launch: false,
             direct_camera: false,
+            direct_keep_pairing: false,
+            direct_pairing_code: None,
+            direct_pairing_name: None,
             tuner_a4: 440,
             tuner_mode: 0,
             tuner_string: -1,
@@ -1056,9 +1168,32 @@ impl Default for Config {
     }
 }
 
-fn load_config() -> Config {
+/// Código de pareamento guardado só vale com 6 dígitos,
+/// igual ao do protocolo; qualquer outra coisa na config é
+/// lixo e não vira código aceito na rede.
+fn valid_pairing_code(code: &str) -> bool {
+    code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Nome do aparelho guardado sem quebra de linha, que
+/// quebraria o formato da config, e com teto de tamanho.
+fn clean_pairing_name(name: &str) -> Option<String> {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let cleaned = cleaned.trim().to_string();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn parse_config(text: &str) -> Config {
     let mut cfg = Config::default();
-    if let Ok(text) = std::fs::read_to_string(config_path()) {
+    {
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -1096,6 +1231,15 @@ fn load_config() -> Config {
                             .unwrap_or(toma_core::VOICE_CLARITY_DEFAULT_AMOUNT),
                     )
                 }
+                "tank_pitch_semitones" => {
+                    cfg.tank_pitch_semitones =
+                        toma_core::clamp_pitch_semitones(value.parse().unwrap_or(0.0))
+                }
+                "tank_pitch_cents" => {
+                    cfg.tank_pitch_cents =
+                        toma_core::clamp_pitch_cents(value.parse().unwrap_or(0))
+                }
+                "auto_update" => cfg.auto_update = flag,
                 "library_clarity_two_pass" => cfg.library_clarity_two_pass = flag,
                 "split_format" => cfg.split_format = value.parse().unwrap_or(0).min(1),
                 "split_folder" => cfg.split_folder = value.to_string(),
@@ -1110,6 +1254,11 @@ fn load_config() -> Config {
                 "broadcast_camera" => cfg.broadcast_camera = flag,
                 "camera_on_launch" => cfg.camera_on_launch = flag,
                 "direct_camera" => cfg.direct_camera = flag,
+                "direct_keep_pairing" => cfg.direct_keep_pairing = flag,
+                "direct_pairing_code" if valid_pairing_code(value) => {
+                    cfg.direct_pairing_code = Some(value.to_string())
+                }
+                "direct_pairing_name" => cfg.direct_pairing_name = clean_pairing_name(value),
                 "tuner_a4" => cfg.tuner_a4 = value.parse().unwrap_or(440).clamp(415, 466),
                 "tuner_mode" => cfg.tuner_mode = value.parse().unwrap_or(0).min(7),
                 "tuner_string" => cfg.tuner_string = value.parse().unwrap_or(-1).clamp(-1, 5),
@@ -1122,7 +1271,88 @@ fn load_config() -> Config {
             }
         }
     }
+    // Manter pareamento desligado não guarda nada: código ou
+    // nome que sobrou na config de uma versão anterior ou de
+    // edição manual é apagado na leitura e na próxima gravação.
+    if !cfg.direct_keep_pairing {
+        cfg.direct_pairing_code = None;
+        cfg.direct_pairing_name = None;
+    }
+    if cfg.direct_pairing_code.is_none() {
+        cfg.direct_pairing_name = None;
+    }
     cfg
+}
+
+fn load_config() -> Config {
+    match std::fs::read_to_string(config_path()) {
+        Ok(text) => parse_config(&text),
+        Err(_) => Config::default(),
+    }
+}
+
+fn config_to_text(cfg: &Config) -> String {
+    let b = |v: bool| if v { 1 } else { 0 };
+    // Desligado grava código e nome vazios, nunca o valor
+    // antigo: desligar apaga o guardado de verdade.
+    let (pairing_code, pairing_name) = if cfg.direct_keep_pairing {
+        (
+            cfg.direct_pairing_code.clone().unwrap_or_default(),
+            cfg.direct_pairing_name.clone().unwrap_or_default(),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    format!(
+        "camera={}\nask_name={}\nlang={}\nencoder={}\nencoder_manual={}\nquality={}\nfolder={}\nnaming={}\nshortcut={}\nfullscreen={}\nclose_tray={}\nautostart={}\nbroadcast_voice={}\nraw_voice={}\ndry_tank={}\nloopback={}\nexclusive={}\ntank_gain={}\nmic_gain={}\nmonitor_volume={}\nmix_cleanup={}\nvoice_clarity={}\nvoice_clarity_amount={}\nvoice_clarity_model={}\ntank_pitch_semitones={}\ntank_pitch_cents={}\nauto_update={}\nlibrary_clarity_two_pass={}\nsplit_format={}\nsplit_folder={}\nsave_settings={}\ntank_device={}\nvoice_device={}\noutput_device={}\nmonitor_tank={}\nmonitor_voice={}\ntank_muted={}\nvoice_muted={}\nbroadcast_camera={}\ncamera_on_launch={}\ndirect_camera={}\ndirect_keep_pairing={}\ndirect_pairing_code={}\ndirect_pairing_name={}\ntuner_a4={}\ntuner_mode={}\ntuner_string={}\n",
+        cfg.camera.clone().unwrap_or_default(),
+        b(cfg.ask_name),
+        cfg.lang,
+        cfg.encoder,
+        b(cfg.encoder_manual),
+        cfg.quality,
+        cfg.folder,
+        cfg.naming,
+        cfg.shortcut,
+        b(cfg.fullscreen),
+        b(cfg.close_tray),
+        b(cfg.autostart),
+        b(cfg.broadcast_voice),
+        b(cfg.raw_voice),
+        b(cfg.dry_tank),
+        b(cfg.loopback),
+        b(cfg.exclusive),
+        cfg.tank_gain,
+        cfg.mic_gain,
+        cfg.monitor_volume,
+        b(cfg.mix_cleanup),
+        b(cfg.voice_clarity),
+        cfg.voice_clarity_amount,
+        cfg.voice_clarity_model,
+        cfg.tank_pitch_semitones,
+        cfg.tank_pitch_cents,
+        b(cfg.auto_update),
+        b(cfg.library_clarity_two_pass),
+        cfg.split_format,
+        cfg.split_folder,
+        b(cfg.save_settings),
+        cfg.tank_device.clone().unwrap_or_default(),
+        cfg.voice_device.clone().unwrap_or_default(),
+        cfg.output_device.clone().unwrap_or_default(),
+        b(cfg.monitor_tank),
+        b(cfg.monitor_voice),
+        b(cfg.tank_muted),
+        b(cfg.voice_muted),
+        b(cfg.broadcast_camera),
+        b(cfg.camera_on_launch),
+        b(cfg.direct_camera),
+        b(cfg.direct_keep_pairing),
+        pairing_code,
+        pairing_name,
+        cfg.tuner_a4,
+        cfg.tuner_mode,
+        cfg.tuner_string,
+    )
 }
 
 fn save_config(cfg: &Config) {
@@ -1130,54 +1360,7 @@ fn save_config(cfg: &Config) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let b = |v: bool| if v { 1 } else { 0 };
-    let _ = std::fs::write(
-        &path,
-        format!(
-            "camera={}\nask_name={}\nlang={}\nencoder={}\nencoder_manual={}\nquality={}\nfolder={}\nnaming={}\nshortcut={}\nfullscreen={}\nclose_tray={}\nautostart={}\nbroadcast_voice={}\nraw_voice={}\ndry_tank={}\nloopback={}\nexclusive={}\ntank_gain={}\nmic_gain={}\nmonitor_volume={}\nmix_cleanup={}\nvoice_clarity={}\nvoice_clarity_amount={}\nvoice_clarity_model={}\nlibrary_clarity_two_pass={}\nsplit_format={}\nsplit_folder={}\nsave_settings={}\ntank_device={}\nvoice_device={}\noutput_device={}\nmonitor_tank={}\nmonitor_voice={}\ntank_muted={}\nvoice_muted={}\nbroadcast_camera={}\ncamera_on_launch={}\ndirect_camera={}\ntuner_a4={}\ntuner_mode={}\ntuner_string={}\n",
-            cfg.camera.clone().unwrap_or_default(),
-            b(cfg.ask_name),
-            cfg.lang,
-            cfg.encoder,
-            b(cfg.encoder_manual),
-            cfg.quality,
-            cfg.folder,
-            cfg.naming,
-            cfg.shortcut,
-            b(cfg.fullscreen),
-            b(cfg.close_tray),
-            b(cfg.autostart),
-            b(cfg.broadcast_voice),
-            b(cfg.raw_voice),
-            b(cfg.dry_tank),
-            b(cfg.loopback),
-            b(cfg.exclusive),
-            cfg.tank_gain,
-            cfg.mic_gain,
-            cfg.monitor_volume,
-            b(cfg.mix_cleanup),
-            b(cfg.voice_clarity),
-            cfg.voice_clarity_amount,
-            cfg.voice_clarity_model,
-            b(cfg.library_clarity_two_pass),
-            cfg.split_format,
-            cfg.split_folder,
-            b(cfg.save_settings),
-            cfg.tank_device.clone().unwrap_or_default(),
-            cfg.voice_device.clone().unwrap_or_default(),
-            cfg.output_device.clone().unwrap_or_default(),
-            b(cfg.monitor_tank),
-            b(cfg.monitor_voice),
-            b(cfg.tank_muted),
-            b(cfg.voice_muted),
-            b(cfg.broadcast_camera),
-            b(cfg.camera_on_launch),
-            b(cfg.direct_camera),
-            cfg.tuner_a4,
-            cfg.tuner_mode,
-            cfg.tuner_string,
-        ),
-    );
+    let _ = std::fs::write(&path, config_to_text(cfg));
 }
 
 #[derive(Clone)]
@@ -1372,7 +1555,16 @@ impl Toma {
                         if !info.hardware {
                             continue;
                         }
-                        let ok = record::probe_encoder_codec(info.ffmpeg_name);
+                        let ok = std::panic::catch_unwind(|| {
+                            record::probe_encoder_codec(info.ffmpeg_name)
+                        })
+                        .unwrap_or_else(|_| {
+                            log_line(&format!(
+                                "pânico capturado testando {}, tratando como não respondeu",
+                                info.label
+                            ));
+                            false
+                        });
                         log_line(&format!(
                             "{} {} neste computador",
                             info.label,
@@ -1395,33 +1587,33 @@ impl Toma {
                 .await;
             if this
                 .update(cx, |app, cx| {
-                    let mut dirty = app.poll_direct();
-                    dirty |= app.poll_tuner();
-                    dirty |= app.poll_encoder_auto();
-                    dirty |= app.poll_monitor();
-                    dirty |= app.poll_captures();
-                    dirty |= app.poll_devices();
-                    dirty |= app.poll_folder_pick();
-                    dirty |= app.poll_library_clarity();
-                    dirty |= app.poll_split_tracks();
-                    dirty |= app.poll_split_folder_pick();
+                    let mut dirty = app.guard_poll("poll_direct", |a| a.poll_direct());
+                    dirty |= app.guard_poll("poll_tuner", |a| a.poll_tuner());
+                    dirty |= app.guard_poll("poll_encoder_auto", |a| a.poll_encoder_auto());
+                    dirty |= app.guard_poll("poll_monitor", |a| a.poll_monitor());
+                    dirty |= app.guard_poll("poll_captures", |a| a.poll_captures());
+                    dirty |= app.guard_poll("poll_devices", |a| a.poll_devices());
+                    dirty |= app.guard_poll("poll_folder_pick", |a| a.poll_folder_pick());
+                    dirty |= app.guard_poll("poll_library_clarity", |a| {
+                        a.poll_library_clarity()
+                    });
+                    dirty |= app.guard_poll("poll_split_tracks", |a| a.poll_split_tracks());
+                    dirty |= app.guard_poll("poll_split_folder_pick", |a| {
+                        a.poll_split_folder_pick()
+                    });
                     windows::vigia_visibilidade();
                     if windows::pediu_para_frente() {
                         windows::mostrar_janela();
                         dirty = true;
                     }
-                    if app.poll_tray() {
+                    if app.guard_poll("poll_tray", |a| a.poll_tray()) {
                         dirty = true;
                     }
                     app.preview_shared.active.store(
                         app.tab == Tab::Record && windows::visibilidade_desejada(),
                         Ordering::Relaxed,
                     );
-                    let phase = format!("{:?}", app.update.phase());
-                    if phase != app.update_phase_seen {
-                        app.update_phase_seen = phase;
-                        dirty = true;
-                    }
+                    dirty |= app.guard_poll("poll_update", |a| a.poll_update());
                     if app.status != app.status_seen {
                         app.status_seen = app.status.clone();
                         app.status_until = Some(Instant::now() + Duration::from_secs(8));
@@ -1432,6 +1624,11 @@ impl Toma {
                         app.recorder.tick();
                     }
                     if app.quit_requested {
+                        // Instala ao fechar, nunca gravando:
+                        // gravando, o instalador baixado fica
+                        // para a próxima abertura conferir.
+                        app.install_update_if_ready("fechando o Toma");
+                        marcar_motivo_saida("sair pedido, encerrando pelo relógio lento");
                         cx.quit();
                         return;
                     }
@@ -1504,6 +1701,9 @@ impl Toma {
             split_format: cfg.split_format,
             split_folder: cfg.split_folder.clone(),
             text_focus: 0,
+            focus_handle: cx.focus_handle(),
+            text_cursor: 0,
+            text_anchor: None,
             devices_loaded: false,
             file_naming: cfg.naming,
             shortcut_record: cfg.shortcut,
@@ -1512,6 +1712,9 @@ impl Toma {
             launch_with_windows: cfg.autostart || windows::autostart_ligado(),
             update: update::UpdateShared::new(),
             update_phase_seen: String::new(),
+            auto_update: cfg.auto_update,
+            update_install_started: false,
+            update_waiting_recording: false,
             tank_capture: None,
             mic_capture: None,
             broadcast_capture: None,
@@ -1519,6 +1722,10 @@ impl Toma {
             direct_receiver: None,
             direct_pairing_open: false,
             direct_selected: cfg.direct_camera,
+            direct_keep_pairing: cfg.direct_keep_pairing,
+            direct_saved_code: cfg.direct_pairing_code.clone(),
+            direct_saved_name: cfg.direct_pairing_name.clone(),
+            direct_auto_accept: false,
             direct_seen: String::new(),
             direct_fixed_warning_seen: false,
             direct_lan_ip: None,
@@ -1557,6 +1764,8 @@ impl Toma {
             voice_clarity: cfg.voice_clarity,
             voice_clarity_amount: cfg.voice_clarity_amount,
             voice_clarity_model: cfg.voice_clarity_model,
+            tank_pitch_semitones: cfg.tank_pitch_semitones,
+            tank_pitch_cents: cfg.tank_pitch_cents,
             save_settings: cfg.save_settings,
             monitor_output: None,
             monitor_opening: None,
@@ -1584,6 +1793,7 @@ impl Toma {
             encoder_ok,
             rec_fps: 30,
             quit_requested: false,
+            should_close_registered: false,
             tray_rebuild: false,
             fullscreen_pending: cfg.fullscreen,
             probe_cache: std::collections::HashMap::new(),
@@ -1598,15 +1808,58 @@ impl Toma {
             tick_count: 0,
         };
         app.rebuild_tray();
+        // Atualização automática ligada confere ao abrir e
+        // baixa sozinha em thread própria, com progresso na
+        // barra de estado e nos Ajustes. Instalação da Loja
+        // não baixa instalador nem abre a Loja sozinha ao
+        // abrir: a Loja atualiza pelo caminho dela e o botão
+        // manual continua abrindo a Loja.
+        if app.auto_update && !update::instalado_pela_loja() {
+            log_line("atualização automática ligada: conferindo ao abrir");
+            update::start(Arc::clone(&app.update));
+        }
+        // Manter pareamento: já escuta ao abrir com o código
+        // guardado, sem abrir o painel, sem selecionar fonte
+        // nova e sem ligar a câmera do celular. Escutar só
+        // aceita a reconexão quando o celular vier; a fonte
+        // escolhida guardada continua a mesma e a câmera
+        // desligada ao abrir continua desligada até conectar.
+        if app.direct_keep_pairing {
+            if let Some(code) = app.direct_saved_code.clone() {
+                app.direct_auto_accept = true;
+                app.direct_lan_ip = Self::lan_ip();
+                app.start_direct_receiver_with_code(&code, true);
+                if app.direct_receiver.is_some() {
+                    log_line(
+                        "pareamento guardado: escutando ao abrir, esperando o celular reconectar",
+                    );
+                }
+            }
+        }
         app
     }
 
     /// Guarda as escolhas atuais entre aberturas.
     fn persist(&self) {
         if !self.save_settings {
-            // Só o interruptor fica guardado, o resto não grava.
+            // Só o interruptor fica guardado, o resto não
+            // grava, menos o pareamento: ligar ou desligar
+            // manter pareamento é escolha explícita e desligar
+            // tem que apagar o código guardado na hora.
             let mut cfg = load_config();
             cfg.save_settings = false;
+            cfg.auto_update = self.auto_update;
+            cfg.direct_keep_pairing = self.direct_keep_pairing;
+            cfg.direct_pairing_code = if self.direct_keep_pairing {
+                self.direct_saved_code.clone()
+            } else {
+                None
+            };
+            cfg.direct_pairing_name = if self.direct_keep_pairing {
+                self.direct_saved_name.clone()
+            } else {
+                None
+            };
             save_config(&cfg);
             return;
         }
@@ -1639,6 +1892,9 @@ impl Toma {
             voice_clarity: self.voice_clarity,
             voice_clarity_amount: self.voice_clarity_amount,
             voice_clarity_model: self.voice_clarity_model,
+            tank_pitch_semitones: self.tank_pitch_semitones,
+            tank_pitch_cents: self.tank_pitch_cents,
+            auto_update: self.auto_update,
             library_clarity_two_pass: self.library_clarity_two_pass,
             split_format: self.split_format,
             split_folder: self.split_folder.clone(),
@@ -1653,6 +1909,17 @@ impl Toma {
             broadcast_camera: self.broadcast_camera,
             camera_on_launch: self.camera_on_launch,
             direct_camera: self.direct_selected,
+            direct_keep_pairing: self.direct_keep_pairing,
+            direct_pairing_code: if self.direct_keep_pairing {
+                self.direct_saved_code.clone()
+            } else {
+                None
+            },
+            direct_pairing_name: if self.direct_keep_pairing {
+                self.direct_saved_name.clone()
+            } else {
+                None
+            },
             tuner_a4: self.tuner_a4,
             tuner_mode: self.tuner_mode,
             tuner_string: self.tuner_string.map(|i| i as i32).unwrap_or(-1),
@@ -1684,6 +1951,9 @@ impl Toma {
         self.voice_clarity = cfg.voice_clarity;
         self.voice_clarity_amount = cfg.voice_clarity_amount;
         self.voice_clarity_model = cfg.voice_clarity_model;
+        self.tank_pitch_semitones = cfg.tank_pitch_semitones;
+        self.tank_pitch_cents = cfg.tank_pitch_cents;
+        self.auto_update = cfg.auto_update;
         self.library_clarity_two_pass = cfg.library_clarity_two_pass;
         self.split_format = cfg.split_format;
         self.split_folder = cfg.split_folder;
@@ -1694,6 +1964,16 @@ impl Toma {
         self.broadcast_camera = false;
         self.camera_on_launch = cfg.camera_on_launch;
         self.direct_selected = false;
+        // Restaurar padrões também esquece o pareamento
+        // guardado e gira o código, sem derrubar a sessão
+        // aqui: quem chama decide o resto da tela.
+        self.direct_keep_pairing = false;
+        self.direct_saved_code = None;
+        self.direct_saved_name = None;
+        self.direct_auto_accept = false;
+        if let Some(receiver) = &self.direct_receiver {
+            receiver.set_code(&Self::new_pairing_code());
+        }
         self.tuner_a4 = cfg.tuner_a4;
         self.tuner_a4_shared
             .store(cfg.tuner_a4 as u32, Ordering::Relaxed);
@@ -1711,6 +1991,23 @@ impl Toma {
         if result.is_err() {
             log_line(&format!("pânico capturado em {what}, app continua aberto"));
             self.error_banner = Some(t("Algo falhou nesta ação, mas o Toma continua aberto. Veja o log em Vídeos/Toma/toma.log").to_string());
+        }
+    }
+
+    /// Poll do relógio lento com a mesma proteção do clique:
+    /// pânico numa conferência vira aviso e log, não derruba
+    /// a tarefa do relógio nem o processo junto.
+    fn guard_poll(&mut self, what: &str, f: impl FnOnce(&mut Self) -> bool) -> bool {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
+        match result {
+            Ok(dirty) => dirty,
+            Err(_) => {
+                log_line(&format!(
+                    "pânico capturado em {what} no relógio lento, app continua aberto"
+                ));
+                self.error_banner = Some(t("Algo falhou nesta ação, mas o Toma continua aberto. Veja o log em Vídeos/Toma/toma.log").to_string());
+                true
+            }
         }
     }
 
@@ -1772,6 +2069,7 @@ impl Toma {
                         dirty = true;
                     }
                     "toma-sair" => {
+                        marcar_motivo_saida("sair pelo menu da bandeja");
                         self.quit_requested = true;
                         dirty = true;
                     }
@@ -1809,6 +2107,10 @@ impl Toma {
         }
         self.tab = tab;
         self.open_menu = None;
+        if self.rename_target.is_none() && self.name_prompt.is_none() {
+            self.text_focus = 0;
+            self.text_anchor = None;
+        }
         if tab == Tab::Tuner {
             self.open_tuner();
         }
@@ -1937,6 +2239,9 @@ impl Toma {
         }
         self.camera_enabled = enabled;
         self.clear_camera_preview();
+        if enabled {
+            self.direct_auto_accept = true;
+        }
         if enabled && self.direct_selected {
             // Fonte escolhida é o celular direto. Se ele foi
             // desligado pelo PC e o companheiro segue aberto,
@@ -1955,6 +2260,7 @@ impl Toma {
             self.spawn_scan(false, false, true);
         } else {
             self.camera_start_pending = false;
+            self.direct_auto_accept = false;
             // Desligar manda STOP ao companheiro: ele para de
             // transmitir e libera a câmera do celular. O
             // receptor fica ocioso para o START chamar de
@@ -1969,6 +2275,7 @@ impl Toma {
 
     fn choose_camera(&mut self, name: String) {
         self.direct_selected = false;
+        self.direct_auto_accept = false;
         self.selected_camera = Some(name.clone());
         self.persist();
         self.status = format!("{}: {name}", t("fonte de vídeo atual"));
@@ -2015,6 +2322,7 @@ impl Toma {
         }
         self.direct_selected = true;
         self.camera_enabled = true;
+        self.direct_auto_accept = true;
         self.direct_lan_ip = Self::lan_ip();
         if self.direct_receiver.is_none() {
             self.start_direct_receiver();
@@ -2027,21 +2335,43 @@ impl Toma {
     }
 
     fn start_direct_receiver(&mut self) {
-        // A direta assume a prévia: captura do Windows fecha,
-        // sem chamar o celular pelo caminho antigo.
-        self.camera = None;
-        self.camera_start_pending = false;
-        self.clear_camera_preview();
-        let code = Self::new_pairing_code();
-        match direct_camera::DirectCameraReceiver::start(&direct_camera::default_bind(), &code) {
+        // Com manter pareamento, o código vigente é o
+        // guardado; sem ele, código novo a cada pareamento.
+        let code = if self.direct_keep_pairing {
+            self.direct_saved_code
+                .clone()
+                .filter(|code| valid_pairing_code(code))
+                .unwrap_or_else(Self::new_pairing_code)
+        } else {
+            Self::new_pairing_code()
+        };
+        self.start_direct_receiver_with_code(&code, false);
+    }
+
+    /// Começa a escutar com um código dado. Só escutar, ao
+    /// abrir pelo pareamento guardado, não fecha a captura
+    /// do Windows nem limpa a prévia: a direta só assume
+    /// quando o celular conectar e for aceito.
+    fn start_direct_receiver_with_code(&mut self, code: &str, listen_only: bool) {
+        if !listen_only {
+            // A direta assume a prévia: captura do Windows
+            // fecha, sem chamar o celular pelo caminho antigo.
+            self.camera = None;
+            self.camera_start_pending = false;
+            self.clear_camera_preview();
+        }
+        match direct_camera::DirectCameraReceiver::start(&direct_camera::default_bind(), code) {
             Ok(receiver) => {
                 log_line(&format!(
                     "câmera direta escutando na porta {}, esperando o celular",
                     receiver.local_addr().port()
                 ));
+                if self.direct_keep_pairing {
+                    self.direct_saved_code = Some(receiver.code());
+                }
                 self.direct_receiver = Some(receiver);
                 self.direct_seen = "waiting".to_string();
-                if self.direct_lan_ip.is_none() {
+                if !listen_only && self.direct_lan_ip.is_none() {
                     self.error_banner = Some(
                         t("Endereço deste computador na rede local não encontrado. Conecte no Wi-Fi e tente de novo.")
                             .to_string(),
@@ -2060,12 +2390,100 @@ impl Toma {
     }
 
     /// Novo código: receptor recomeça com código girado, o
-    /// velho não conecta mais.
+    /// velho não conecta mais. Com manter pareamento, o
+    /// código novo é o que fica guardado e o nome do
+    /// aparelho antigo sai, senão o código velho voltava na
+    /// próxima abertura e girar não valia nada.
     fn rotate_direct_code(&mut self) {
         self.direct_receiver = None;
         self.direct_lan_ip = Self::lan_ip();
+        if self.direct_keep_pairing {
+            self.direct_saved_code = None;
+            self.direct_saved_name = None;
+        }
         self.start_direct_receiver();
+        self.persist();
         self.status = t("Esperando o celular conectar").to_string();
+    }
+
+    /// Interruptor Manter pareamento com o celular. Ligar
+    /// guarda o código vigente, ou gera um e já escuta, sem
+    /// ligar a câmera do celular. Desligar apaga código e
+    /// nome guardados e gira o código do receptor: o velho
+    /// não reconecta mais, a sessão já pareada continua até
+    /// cair ou ser esquecida.
+    fn set_direct_keep_pairing(&mut self, keep: bool) {
+        if keep == self.direct_keep_pairing {
+            return;
+        }
+        self.direct_keep_pairing = keep;
+        if keep {
+            self.direct_auto_accept = true;
+            self.direct_lan_ip = Self::lan_ip();
+            match &self.direct_receiver {
+                Some(receiver) => {
+                    self.direct_saved_code = Some(receiver.code());
+                }
+                None => {
+                    let code = self
+                        .direct_saved_code
+                        .clone()
+                        .filter(|code| valid_pairing_code(code))
+                        .unwrap_or_else(Self::new_pairing_code);
+                    self.start_direct_receiver_with_code(&code, true);
+                }
+            }
+            self.status = t("Pareamento guardado: o celular reconecta sem código novo ao abrir o Toma.").to_string();
+            log_line("manter pareamento ligado, código guardado sem ir para o log");
+        } else {
+            self.direct_saved_code = None;
+            self.direct_saved_name = None;
+            self.direct_auto_accept = false;
+            if let Some(receiver) = &self.direct_receiver {
+                receiver.set_code(&Self::new_pairing_code());
+            }
+            self.status = t("Pareamento não será guardado: código novo gerado.").to_string();
+            log_line("manter pareamento desligado, código guardado apagado e código girado");
+        }
+        self.persist();
+    }
+
+    /// Esquecer aparelho: apaga código e nome guardados,
+    /// gira o código e derruba a sessão atual se houver. Com
+    /// manter pareamento ainda ligado, o código novo fica
+    /// guardado para o próximo pareamento; o aparelho
+    /// esquecido não volta com o código velho.
+    fn forget_direct_device(&mut self) {
+        if self.recorder.state == RecorderState::Recording {
+            self.status = t("Pare a gravação para ligar ou desligar a câmera.").to_string();
+            return;
+        }
+        let code = Self::new_pairing_code();
+        self.direct_saved_name = None;
+        self.direct_saved_code = if self.direct_keep_pairing {
+            Some(code.clone())
+        } else {
+            None
+        };
+        self.direct_auto_accept = self.direct_keep_pairing;
+        match &self.direct_receiver {
+            Some(receiver) => {
+                receiver.set_code(&code);
+                receiver.drop_session();
+            }
+            None => {
+                self.direct_lan_ip = Self::lan_ip();
+                self.start_direct_receiver_with_code(&code, true);
+            }
+        }
+        self.direct_pairing_open = false;
+        self.direct_seen = "waiting".to_string();
+        self.clear_camera_preview();
+        self.persist();
+        self.status =
+            t("Aparelho esquecido e código novo gerado. Pareie de novo para reconectar.")
+                .to_string();
+        log_line("aparelho esquecido, sessão derrubada e código girado");
     }
 
     fn stop_direct(&mut self) {
@@ -2075,6 +2493,7 @@ impl Toma {
         }
         if let Some(receiver) = &self.direct_receiver { receiver.stop_stream(); }
         self.direct_pairing_open = false;
+        self.direct_auto_accept = false;
         self.direct_seen = "stopped".to_string();
         self.camera_enabled = false;
         self.clear_camera_preview();
@@ -2115,7 +2534,14 @@ impl Toma {
                 fixed_bitrate_warning,
                 ..
             } => {
-                if self.direct_selected || self.direct_pairing_open {
+                if self.direct_selected || self.direct_pairing_open || self.direct_auto_accept {
+                    if !self.direct_selected {
+                        // Receptor só escutando aceitou a
+                        // reconexão: a direta assume a prévia
+                        // agora, captura do Windows fecha.
+                        self.camera = None;
+                        self.camera_start_pending = false;
+                    }
                     self.direct_selected = true;
                     self.camera_enabled = true;
                     self.frame_size = (*width, *height);
@@ -2136,6 +2562,13 @@ impl Toma {
                     let reconnected = self.direct_seen == "disconnected";
                     self.direct_seen = "connected".to_string();
                     self.direct_pairing_open = false;
+                    if self.direct_keep_pairing {
+                        // Nome e código do aparelho que conectou
+                        // ficam guardados; código não vai ao log.
+                        self.direct_saved_code = Some(receiver.code());
+                        self.direct_saved_name = clean_pairing_name(name);
+                        self.persist();
+                    }
                     let message = if reconnected {
                         format!("{}: {name}", t("Celular reconectou"))
                     } else {
@@ -2327,7 +2760,7 @@ impl Toma {
         let mut rows: Vec<AnyElement> = Vec::new();
         // Câmera direta só aparece conectada, cartão idêntico
         // à prévia: ponto verde, nome do aparelho e rede local.
-        if let Some(direct_camera::DirectStatus::Connected { name, stats, weak, codec, bitrate_kbps, bitrate_mode, fixed_bitrate_warning, .. }) = self.direct_status() {
+        if let Some(direct_camera::DirectStatus::Connected { name, stats, weak, codec, codec_fallback, bitrate_kbps, bitrate_mode, fixed_bitrate_warning, jitter_dropped, .. }) = self.direct_status() {
             let chosen = self.direct_selected;
             rows.push(
                 div()
@@ -2361,12 +2794,29 @@ impl Toma {
                                     .text_size(px(11.))
                                     .child(t("Câmera direta · Wi-Fi · rede local").to_string()),
                             )
-                            .when(codec == toma_core::direct_camera::DirectCodec::H264, |d| {
+                            .child(
+                                div()
+                                    .text_color(rgb(MUTED))
+                                    .text_size(px(11.))
+                                    .child(if codec.is_video_codec() {
+                                        format!(
+                                            "{} · {}",
+                                            codec.label(),
+                                            Self::direct_bitrate_label(bitrate_mode, bitrate_kbps)
+                                        )
+                                    } else {
+                                        codec.label().to_string()
+                                    }),
+                            )
+                            .when(codec_fallback, |d| {
                                 d.child(
                                     div()
-                                        .text_color(rgb(MUTED))
+                                        .text_color(rgb(0xe8a33d))
                                         .text_size(px(11.))
-                                        .child(Self::direct_bitrate_label(bitrate_mode, bitrate_kbps)),
+                                        .child(
+                                            t("H.265 não passou no teste do celular, usando H.264")
+                                                .to_string(),
+                                        ),
                                 )
                             })
                             .child(
@@ -2374,11 +2824,11 @@ impl Toma {
                                     .text_color(rgb(if weak || fixed_bitrate_warning { 0xe8a33d } else { MUTED }))
                                     .text_size(px(11.))
                                     .child(if fixed_bitrate_warning {
-                                        format!("{} · {} {} · {} {}", t("bitrate fixo pode não caber na rede"), stats.unique, t("quadros recebidos"), stats.dropped + stats.stale_dropped, t("descartados"))
+                                        format!("{} · {} {} · {} {}", t("bitrate fixo pode não caber na rede"), stats.unique, t("quadros recebidos"), stats.dropped + stats.stale_dropped + jitter_dropped, t("descartados"))
                                     } else if weak && !bitrate_mode.is_fixed() {
-                                        format!("{} · {} {} · {} {}", t("Rede fraca, taxa reduzida para manter a imagem"), stats.unique, t("quadros recebidos"), stats.dropped + stats.stale_dropped, t("descartados"))
+                                        format!("{} · {} {} · {} {}", t("Rede fraca, taxa reduzida para manter a imagem"), stats.unique, t("quadros recebidos"), stats.dropped + stats.stale_dropped + jitter_dropped, t("descartados"))
                                     } else {
-                                        format!("{} {} · {} {}", stats.unique, t("quadros recebidos"), stats.dropped + stats.stale_dropped, t("descartados"))
+                                        format!("{} {} · {} {}", stats.unique, t("quadros recebidos"), stats.dropped + stats.stale_dropped + jitter_dropped, t("descartados"))
                                     }),
                             )
                             .when(!chosen, |d| {
@@ -2397,6 +2847,7 @@ impl Toma {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.guard("choose_direct", |a| {
                                                 a.direct_selected = true;
+                                                a.direct_auto_accept = true;
                                                 a.camera_enabled = true;
                                                 a.camera = None;
                                                 a.persist();
@@ -2834,6 +3285,9 @@ impl Toma {
             c.set_gain(self.tank_gain_db as f32, self.tank_muted);
             // Tank-G nunca recebe clareza, nem por engano.
             c.set_clarity(false, self.voice_clarity_amount, self.voice_clarity_model);
+            // Compensação de afinação só na cópia de escuta
+            // do retorno; a faixa gravada segue fiel.
+            c.set_pitch(self.tank_pitch_semitones, self.tank_pitch_cents);
         }
         if let Some(c) = &self.mic_capture {
             c.set_gain(self.mic_gain_db as f32, self.voice_muted);
@@ -2842,11 +3296,14 @@ impl Toma {
                 self.voice_clarity_amount,
                 self.voice_clarity_model,
             );
+            // Voz nunca recebe compensação de afinação.
+            c.set_pitch(0.0, 0);
         }
         if let Some(c) = &self.broadcast_capture {
             c.set_gain(self.mic_gain_db as f32, self.voice_muted);
             // Broadcast já vem processado: clareza não empilha.
             c.set_clarity(false, self.voice_clarity_amount, self.voice_clarity_model);
+            c.set_pitch(0.0, 0);
         }
     }
 
@@ -2854,6 +3311,133 @@ impl Toma {
     /// vindo do Broadcast. Com Broadcast ativo ela pausa
     /// sozinha e a tela avisa, em vez de empilhar dois
     /// isolamentos por IA na mesma voz.
+    /// Rótulo sem ambiguidade da compensação: positivo é
+    /// ouvir acima do tocado, negativo abaixo, zero é sem
+    /// compensação. Guitarra meio tom abaixo para ouvir no
+    /// padrão pede +1.
+    fn pitch_label(&self) -> String {
+        if toma_core::pitch_is_off(self.tank_pitch_semitones, self.tank_pitch_cents) {
+            return t("0, sem compensação").to_string();
+        }
+        let semitones = format!("{:+.1}", self.tank_pitch_semitones).replace('.', ",");
+        let cents = if self.tank_pitch_cents != 0 {
+            format!(" {:+} cents", self.tank_pitch_cents)
+        } else {
+            String::new()
+        };
+        let direction = if self.tank_pitch_semitones > 0.0
+            || (self.tank_pitch_semitones == 0.0 && self.tank_pitch_cents > 0)
+        {
+            t("acima do tocado")
+        } else {
+            t("abaixo do tocado")
+        };
+        format!("{semitones} {} {direction}{cents}", t("semitons"))
+    }
+
+    /// Abre o instalador já baixado e conferido, uma vez
+    /// só, quando a atualização automática está ligada e
+    /// não há gravação em andamento. Gravando, espera e
+    /// avisa em vez de instalar no meio.
+    fn install_update_if_ready(&mut self, reason: &str) -> bool {
+        if !self.auto_update || self.update_install_started {
+            return false;
+        }
+        let update::UpdatePhase::Ready { tag, path } = self.update.phase() else {
+            return false;
+        };
+        if self.recorder.state == RecorderState::Recording {
+            self.update_waiting_recording = true;
+            self.status = format!(
+                "{} {tag}: {}",
+                t("Versão nova disponível"),
+                t("espera a gravação parar para instalar, nunca no meio da gravação")
+            );
+            log_line(&format!(
+                "atualização {tag} pronta gravando: instalação espera parar ou fechar"
+            ));
+            return false;
+        }
+        match update::open_installer(&path, update::installed_scope()) {
+            Ok(()) => {
+                self.update_install_started = true;
+                self.update_waiting_recording = false;
+                self.status = format!("{} {tag}", t("Instalando a atualização"));
+                log_line(&format!(
+                    "atualização {tag}: instalador aberto ({reason}), mesmo escopo da instalação"
+                ));
+                true
+            }
+            Err(message) => {
+                self.error_banner = Some(message.clone());
+                log_line(&format!("atualização {tag} não abriu o instalador: {message}"));
+                false
+            }
+        }
+    }
+
+    /// Progresso e avisos da atualização na barra de estado,
+    /// e a instalação que esperava a gravação parar.
+    fn poll_update(&mut self) -> bool {
+        let phase = self.update.phase();
+        let seen = format!("{phase:?}");
+        let mut dirty = false;
+        if seen != self.update_phase_seen {
+            self.update_phase_seen = seen;
+            dirty = true;
+            match &phase {
+                update::UpdatePhase::Checking => {
+                    if self.auto_update {
+                        self.status = t("Verificando atualização").to_string();
+                    }
+                }
+                update::UpdatePhase::Downloading { tag, percent } => {
+                    self.status = format!("{} {tag}: {percent}%", t("Baixando atualização"));
+                }
+                update::UpdatePhase::Ready { tag, .. } => {
+                    if self.recorder.state == RecorderState::Recording {
+                        self.update_waiting_recording = true;
+                        self.status = format!(
+                            "{} {tag}: {}",
+                            t("Versão nova disponível"),
+                            t("espera a gravação parar para instalar, nunca no meio da gravação")
+                        );
+                        log_line(&format!(
+                            "atualização {tag} baixada e conferida gravando: espera parar ou fechar"
+                        ));
+                    } else if self.auto_update {
+                        self.status = format!(
+                            "{} {tag}: {}",
+                            t("Versão nova disponível"),
+                            t("instala ao fechar ou com um toque nos Ajustes")
+                        );
+                        log_line(&format!(
+                            "atualização {tag} baixada e conferida: instala ao fechar ou com um toque"
+                        ));
+                    }
+                }
+                update::UpdatePhase::Failed { message } => {
+                    if self.auto_update {
+                        self.status = format!("{}: {message}", t("A atualização falhou"));
+                        log_line(&format!("atualização automática falhou: {message}"));
+                    }
+                }
+                update::UpdatePhase::UpToDate => {
+                    if self.auto_update {
+                        log_line("atualização automática: já está na versão mais nova");
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.update_waiting_recording
+            && self.recorder.state != RecorderState::Recording
+        {
+            dirty |= self.install_update_if_ready("gravação parou");
+        }
+        dirty
+    }
+
     fn clarity_effective(&self) -> bool {
         self.voice_clarity && !(self.broadcast_voice && self.broadcast_capture.is_some())
     }
@@ -3963,27 +4547,44 @@ impl Toma {
     fn video_diagnostic(&self) -> String {
         if self.direct_selected {
             let estado = match self.direct_status() {
-                Some(direct_camera::DirectStatus::Connected { name, stats, weak, level, bytes_received, delivered_fps, delivered_mbps, decode_errors, frame_age_ms, codec, bitrate_kbps, bitrate_mode, fixed_bitrate_warning, .. }) => {
-                    // No fixo não há nível de escada: o modo
-                    // e o valor tomam o lugar dele. Na reserva
-                    // JPEG o nível continua sendo fps e tamanho.
-                    let taxa = if codec == toma_core::direct_camera::DirectCodec::H264 {
+                Some(direct_camera::DirectStatus::Connected { name, stats, weak, level, bytes_received, delivered_fps, delivered_mbps, decode_errors, frame_age_ms, codec, codec_fallback, bitrate_kbps, bitrate_mode, fixed_bitrate_warning, jitter_dropped, .. }) => {
+                    // Codec em uso sempre nomeado, junto do
+                    // bitrate. No fixo não há nível de escada:
+                    // o modo e o valor tomam o lugar dele. Na
+                    // reserva JPEG o nível continua sendo fps
+                    // e tamanho.
+                    let taxa = if codec.is_video_codec() {
                         if bitrate_mode.is_fixed() {
-                            Self::direct_bitrate_label(bitrate_mode, bitrate_kbps)
+                            format!(
+                                "{} · {}",
+                                codec.label(),
+                                Self::direct_bitrate_label(bitrate_mode, bitrate_kbps)
+                            )
                         } else {
-                            format!("{} · nível {level}", Self::direct_bitrate_label(bitrate_mode, bitrate_kbps))
+                            format!(
+                                "{} · {} · nível {level}",
+                                codec.label(),
+                                Self::direct_bitrate_label(bitrate_mode, bitrate_kbps)
+                            )
                         }
                     } else {
-                        format!("nível {level}")
+                        format!("{} · nível {level}", codec.label())
                     };
-                    let aviso = if fixed_bitrate_warning {
-                        format!(" · {}", t("bitrate fixo pode não caber na rede"))
+                    let mut avisos: Vec<&str> = Vec::new();
+                    if codec_fallback {
+                        avisos.push(t("H.265 não passou no teste do celular, usando H.264"));
+                    }
+                    if fixed_bitrate_warning {
+                        avisos.push(t("bitrate fixo pode não caber na rede"));
                     } else if weak && !bitrate_mode.is_fixed() {
-                        format!(" · {}", t("Rede fraca, taxa reduzida para manter a imagem"))
-                    } else {
+                        avisos.push(t("Rede fraca, taxa reduzida para manter a imagem"));
+                    }
+                    let aviso = if avisos.is_empty() {
                         String::new()
+                    } else {
+                        format!(" · {}", avisos.join(" · "))
                     };
-                    format!("{name} · {} · {} {} · {} {} · {taxa} · {delivered_fps:.1} fps · {delivered_mbps:.1} Mbps · {} KB · {} {} · {} {}{aviso}", t("Celular conectado pela rede local"), stats.unique, t("quadros recebidos"), stats.dropped + stats.stale_dropped, t("descartados"), bytes_received / 1024, decode_errors, t("erros de decodificação"), frame_age_ms.map(|ms| format!("{ms} ms")).unwrap_or_else(|| t("nenhum quadro ainda").to_string()), t("desde o último quadro"))
+                    format!("{name} · {} · {} {} · {} {} · {jitter_dropped} {} · {taxa} · {delivered_fps:.1} fps · {delivered_mbps:.1} Mbps · {} KB · {} {} · {} {}{aviso}", t("Celular conectado pela rede local"), stats.unique, t("quadros recebidos"), stats.dropped + stats.stale_dropped + jitter_dropped, t("descartados"), t("descartados por jitter"), bytes_received / 1024, decode_errors, t("erros de decodificação"), frame_age_ms.map(|ms| format!("{ms} ms")).unwrap_or_else(|| t("nenhum quadro ainda").to_string()), t("desde o último quadro"))
                 }
                 Some(direct_camera::DirectStatus::Disconnected { reason, .. }) => {
                     format!("{} ({reason})", t("A conexão com o celular caiu. Esperando ele voltar com o mesmo código."))
@@ -4778,6 +5379,14 @@ impl Toma {
                 } else {
                     None
                 },
+                // Compensação só na cópia do Tank-G da
+                // mistura; em 0 nem entra no mux e a faixa
+                // separada continua fiel em qualquer valor.
+                if toma_core::pitch_is_off(self.tank_pitch_semitones, self.tank_pitch_cents) {
+                    None
+                } else {
+                    Some((self.tank_pitch_semitones, self.tank_pitch_cents))
+                },
             ) {
                 Ok(()) => {
                     self.status = format!("salvo {}", out.display());
@@ -4786,6 +5395,8 @@ impl Toma {
                             .file_stem()
                             .map(|s| s.to_string_lossy().to_string())
                             .unwrap_or_default();
+                        self.text_cursor = stem.len();
+                        self.text_anchor = if stem.is_empty() { None } else { Some(0) };
                         self.name_prompt = Some((out.clone(), stem, String::new()));
                         self.text_focus = 3;
                     }
@@ -5828,6 +6439,52 @@ impl Toma {
                 t("Retorno pelo PC tem atraso. Caixa perto do microfone pode microfonar. Fone direto no Tank-G é o retorno sem atraso.").to_string()))
     }
 
+
+    /// Dá foco de teclado de verdade ao campo: marca o
+    /// campo ativo, põe o cursor no fim, seleciona tudo
+    /// quando pedido e foca a raiz no GPUI, que é quem
+    /// recebe o on_key_down.
+    fn focus_text(&mut self, which: usize, len: usize, select_all: bool, window: &mut Window) {
+        self.text_focus = which;
+        self.text_cursor = len;
+        self.text_anchor = if select_all && len > 0 { Some(0) } else { None };
+        window.focus(&self.focus_handle);
+    }
+
+    /// Texto do campo com cursor visível e seleção pintada.
+    fn text_field_view(&self, text: &str, focused: bool) -> Div {
+        let mut view = div().flex().flex_wrap().items_center();
+        if !focused {
+            return view.child(if text.is_empty() { " ".to_string() } else { text.to_string() });
+        }
+        let cursor = self.text_cursor.min(text.len());
+        let (sel_start, sel_end) = match self.text_anchor {
+            Some(anchor) if anchor != cursor => {
+                (anchor.min(cursor).min(text.len()), anchor.max(cursor).min(text.len()))
+            }
+            _ => (cursor, cursor),
+        };
+        let push = |view: Div, chunk: &str, selected: bool| {
+            if chunk.is_empty() {
+                view
+            } else if selected {
+                view.child(div().bg(rgb(AMBER)).text_color(rgb(0x1c1005)).child(chunk.to_string()))
+            } else {
+                view.child(chunk.to_string())
+            }
+        };
+        view = push(view, &text[..sel_start], false);
+        if sel_start == cursor {
+            view = view.child(div().text_color(rgb(0xfbbf24)).font_weight(FontWeight::BOLD).child("|"));
+        }
+        view = push(view, &text[sel_start..sel_end], sel_end > sel_start);
+        if sel_end == cursor && sel_start != cursor {
+            view = view.child(div().text_color(rgb(0xfbbf24)).font_weight(FontWeight::BOLD).child("|"));
+        }
+        view = push(view, &text[sel_end..], false);
+        view
+    }
+
     fn overlay_panel(&self, title: String, body: Div, cx: &mut Context<Self>) -> AnyElement {
         div()
             .absolute()
@@ -5900,16 +6557,6 @@ impl Toma {
 
     fn overlays(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut out: Vec<AnyElement> = Vec::new();
-        let field = |text: &str| {
-            div()
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(AMBER))
-                .bg(rgb(BAR))
-                .child(format!("{text}|"))
-        };
         let action = |id: &'static str, label: String, primary: bool| {
             div()
                 .id(id)
@@ -5989,6 +6636,9 @@ impl Toma {
                     Some(direct_camera::DirectStatus::Connected { name, .. }) => {
                         format!("{name} · {}", t("Celular conectado pela rede local"))
                     }
+                    _ if self.direct_keep_pairing => {
+                        t("Esperando o celular reconectar com o pareamento guardado.").to_string()
+                    }
                     _ => t("Esperando o celular conectar. O código muda a cada pareamento.")
                         .to_string(),
                 };
@@ -6044,6 +6694,31 @@ impl Toma {
                             .text_size(px(11.))
                             .child(waiting),
                     )
+                    .child(self.toggle_row(
+                        "pair-keep-pairing",
+                        t("Manter pareamento com o celular"),
+                        self.direct_keep_pairing,
+                        cx,
+                        |a| {
+                            let keep = !a.direct_keep_pairing;
+                            a.set_direct_keep_pairing(keep);
+                        },
+                    ))
+                    .when(self.direct_keep_pairing, |d| {
+                        d.child(
+                            div()
+                                .text_color(rgb(0xe8a33d))
+                                .text_size(px(11.))
+                                .child(t("Quem tiver o código guardado e estiver na mesma rede pode conectar a câmera ao Toma. Desligue ou esqueça o aparelho para girar o código.").to_string()),
+                        )
+                        .when_some(self.direct_saved_name.clone(), |d, name| {
+                            d.child(
+                                div().text_color(rgb(MUTED)).text_size(px(11.)).child(
+                                    format!("{}: {name}", t("Aparelho guardado")),
+                                ),
+                            )
+                        })
+                    })
                     .child(
                         div()
                             .flex()
@@ -6060,6 +6735,12 @@ impl Toma {
                                     this.guard("stop_direct", |a| a.stop_direct());
                                     cx.notify();
                                 }),
+                            ))
+                            .child(action("pair-forget-device", t("Esquecer aparelho").to_string(), false).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.guard("forget_device", |a| a.forget_direct_device());
+                                    cx.notify();
+                                }),
                             )),
                     );
                 out.push(self.overlay_panel(t("Câmera direta do celular").to_string(), body, cx));
@@ -6071,7 +6752,24 @@ impl Toma {
                 .flex_col()
                 .gap_3()
                 .child(div().text_color(rgb(MUTED)).child(old.clone()))
-                .child(field(text))
+                .child(
+                    div()
+                        .id("rename-field")
+                        .occlude()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(AMBER))
+                        .bg(rgb(BAR))
+                        .cursor(CursorStyle::IBeam)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let len = this.rename_target.as_ref().map(|r| r.1.len()).unwrap_or(0);
+                            this.focus_text(2, len, false, window);
+                            cx.notify();
+                        }))
+                        .child(self.text_field_view(text, self.text_focus == 2)),
+                )
                 .child(div().text_color(rgb(MUTED)).child(".mkv"))
                 .when(!error.is_empty(), |d| {
                     d.child(div().text_color(rgb(0xf87171)).child(error.clone()))
@@ -6509,7 +7207,24 @@ impl Toma {
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(field(text))
+                .child(
+                    div()
+                        .id("name-field")
+                        .occlude()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(AMBER))
+                        .bg(rgb(BAR))
+                        .cursor(CursorStyle::IBeam)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let len = this.name_prompt.as_ref().map(|r| r.1.len()).unwrap_or(0);
+                            this.focus_text(3, len, false, window);
+                            cx.notify();
+                        }))
+                        .child(self.text_field_view(text, self.text_focus == 3)),
+                )
                 .child(div().text_color(rgb(MUTED)).child(".mkv"))
                 .when(!error.is_empty(), |d| {
                     d.child(div().text_color(rgb(0xf87171)).child(error.clone()))
@@ -6586,15 +7301,20 @@ impl Toma {
                             }))
                             .bg(rgb(BAR))
                             .min_w(px(220.))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.text_focus = 1;
+                            .cursor(CursorStyle::IBeam)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let len = this.library_search.len();
+                                this.focus_text(1, len, false, window);
                                 cx.notify();
                             }))
-                            .child(if self.library_search.is_empty() {
-                                format!("{}: ", t("Buscar pelo nome"))
-                            } else {
-                                format!("{}: {}|", t("Buscar pelo nome"), self.library_search)
-                            }),
+                            .child(
+                                div().flex().items_center().gap_1()
+                                    .child(format!("{}: ", t("Buscar pelo nome")))
+                                    .child(self.text_field_view(
+                                        &self.library_search.clone(),
+                                        self.text_focus == 1,
+                                    )),
+                            ),
                     )
                     .child(
                         div()
@@ -6751,11 +7471,12 @@ impl Toma {
                                 )),
                             )
                             .child(btn("lib-rename", t("Renomear")).on_click(cx.listener(
-                                move |this, _, _, cx| {
+                                move |this, _, window, cx| {
                                     let stem = name_rename.trim_end_matches(".mkv").to_string();
+                                    let len = stem.len();
                                     this.rename_target =
                                         Some((name_rename.clone(), stem, String::new()));
-                                    this.text_focus = 2;
+                                    this.focus_text(2, len, true, window);
                                     cx.notify();
                                 },
                             )))
@@ -6950,6 +7671,46 @@ impl Toma {
                         };
                         a.apply_gains();
                     },
+                ))
+                .child(self.choice_row(
+                    "set-tank-pitch",
+                    t("Compensação de afinação do Tank-G"),
+                    self.pitch_label(),
+                    cx,
+                    |a| {
+                        a.tank_pitch_semitones = if a.tank_pitch_semitones >= 2.0 {
+                            -2.0
+                        } else {
+                            toma_core::clamp_pitch_semitones(a.tank_pitch_semitones + 0.5)
+                        };
+                        a.apply_gains();
+                    },
+                ))
+                .child(self.choice_row(
+                    "set-tank-pitch-cents",
+                    t("Ajuste fino da compensação"),
+                    format!("{:+} cents", self.tank_pitch_cents),
+                    cx,
+                    |a| {
+                        a.tank_pitch_cents = if a.tank_pitch_cents >= 50 {
+                            -50
+                        } else {
+                            toma_core::clamp_pitch_cents(a.tank_pitch_cents + 5)
+                        };
+                        a.apply_gains();
+                    },
+                ))
+                .child(div().py_2().text_color(rgb(MUTED)).text_size(px(11.)).child(
+                    format!(
+                        "{} {} {}",
+                        t("Desloca o conjunto inteiro só na mistura e no retorno, a faixa separada do Tank-G continua fiel. Guitarra afinada meio tom abaixo, para ouvir no tom padrão, pede +1 semitom acima do tocado. Não corrige corda individual nem entonação."),
+                        t("O retorno atrasa cerca de"),
+                        format!(
+                            "{} ms {}",
+                            toma_core::pitch_latency_ms(44_100),
+                            t("a mais com a compensação ligada; na mistura o atraso é compensado.")
+                        )
+                    ),
                 ))
                 .child(self.toggle_row(
                     "set-dry",
@@ -7212,6 +7973,26 @@ impl Toma {
                     },
                 ),
             )
+            .child(self.toggle_row(
+                "set-auto-update",
+                t("Atualização automática"),
+                self.auto_update,
+                cx,
+                |a| {
+                    a.auto_update = !a.auto_update;
+                    if a.auto_update && !update::instalado_pela_loja() {
+                        log_line("atualização automática ligada: conferindo agora");
+                        update::start(Arc::clone(&a.update));
+                    }
+                },
+            ))
+            .child(div().py_2().text_color(rgb(MUTED)).text_size(px(11.)).child(
+                if update::instalado_pela_loja() {
+                    t("Instalação da Microsoft Store: a atualização continua pela Loja, sem baixar instalador do GitHub.").to_string()
+                } else {
+                    t("Ligada, confere ao abrir e baixa sozinha a versão nova, com progresso aqui e na barra de estado. Instala ao fechar ou com um toque, nunca no meio de uma gravação: gravando, espera parar ou fechar e avisa. Desligada, fica a verificação manual abaixo.").to_string()
+                },
+            ))
             .child(
                 div()
                     .py_2()
@@ -7290,7 +8071,13 @@ impl Toma {
                         t("Versão nova disponível")
                     )))
                     .child(div().text_color(rgb(MUTED)).child(
-                        t("Atualização baixada e conferida. Abra o instalador para concluir, no mesmo escopo da instalação atual.").to_string(),
+                        if self.recorder.state == RecorderState::Recording {
+                            t("Atualização baixada e conferida. Espera a gravação parar para instalar, nunca no meio da gravação.").to_string()
+                        } else if self.auto_update {
+                            t("Atualização baixada e conferida. Instala ao fechar o Toma ou agora com um toque, no mesmo escopo da instalação atual.").to_string()
+                        } else {
+                            t("Atualização baixada e conferida. Abra o instalador para concluir, no mesmo escopo da instalação atual.").to_string()
+                        },
                     ))
                     .child(
                         div().id("update-open").occlude().px_4().py_2().rounded_md()
@@ -7305,7 +8092,13 @@ impl Toma {
                                 }
                                 cx.notify();
                             }))
-                            .child(t("Abrir instalador baixado").to_string()),
+                            .child(
+                                if self.auto_update {
+                                    t("Instalar agora").to_string()
+                                } else {
+                                    t("Abrir instalador baixado").to_string()
+                                },
+                            ),
                     )
             }
             update::UpdatePhase::StoreOpened => content
@@ -7484,6 +8277,46 @@ impl Toma {
                     t("O celular precisa do app companheiro do Toma instalado, na mesma rede Wi-Fi deste computador.").to_string(),
                 ))
                 .child(self.toggle_row(
+                    "set-keep-pairing",
+                    t("Manter pareamento com o celular"),
+                    self.direct_keep_pairing,
+                    cx,
+                    |a| {
+                        let keep = !a.direct_keep_pairing;
+                        a.set_direct_keep_pairing(keep);
+                    },
+                ))
+                .when(self.direct_keep_pairing, |d| {
+                    d.child(
+                        div()
+                            .text_color(rgb(0xe8a33d))
+                            .text_size(px(11.))
+                            .child(t("Quem tiver o código guardado e estiver na mesma rede pode conectar a câmera ao Toma. Desligue ou esqueça o aparelho para girar o código.").to_string()),
+                    )
+                    .when_some(self.direct_saved_name.clone(), |d, name| {
+                        d.child(
+                            div().text_color(rgb(MUTED)).text_size(px(11.)).child(
+                                format!("{}: {name}", t("Aparelho guardado")),
+                            ),
+                        )
+                    })
+                })
+                .when(
+                    self.direct_saved_code.is_some() || self.direct_receiver.is_some(),
+                    |d| {
+                        d.child(
+                            div().id("set-forget-device").occlude().px_3().py_2().rounded_md().cursor_pointer()
+                                .border_1().border_color(rgb(0x4a443e)).bg(rgb(BAR))
+                                .hover(|st| st.bg(rgb(0x3a342f)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.guard("forget_device", |a| a.forget_direct_device());
+                                    cx.notify();
+                                }))
+                                .child(t("Esquecer aparelho").to_string()),
+                        )
+                    },
+                )
+                .child(self.toggle_row(
                     "set-camera-enabled",
                     t("Câmera"),
                     self.camera_enabled,
@@ -7587,15 +8420,23 @@ impl Toma {
                         .border_1()
                         .border_color(rgb(if self.text_focus == 4 { AMBER } else { 0x4a443e }))
                         .bg(rgb(BAR))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.text_focus = 4;
+                        .cursor(CursorStyle::IBeam)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.folder_edit.is_empty() {
+                                this.folder_edit = this.folder_path.clone();
+                            }
+                            let len = this.folder_edit.len();
+                            this.focus_text(4, len, false, window);
                             cx.notify();
                         }))
-                        .child(if self.folder_edit.is_empty() {
-                            self.folder_path.clone()
-                        } else {
-                            self.folder_edit.clone()
-                        }),
+                        .child(self.text_field_view(
+                            &if self.folder_edit.is_empty() {
+                                self.folder_path.clone()
+                            } else {
+                                self.folder_edit.clone()
+                            },
+                            self.text_focus == 4,
+                        )),
                 )
                 .child(
                     div()
@@ -7750,6 +8591,12 @@ impl Toma {
 
 impl Render for Toma {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Foco inicial e ao abrir painel de texto: sem
+        // elemento focado o GPUI não entrega tecla a
+        // ninguém, e era isso que matava o renomear.
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus_handle);
+        }
         if self.fullscreen_pending {
             self.fullscreen_pending = false;
             if !window.is_fullscreen() {
@@ -7758,21 +8605,40 @@ impl Render for Toma {
         }
         // Fechar para a bandeja só quando a escolha está ligada:
         // esconde sem moldura e o ícone ou a segunda abertura
-        // traz de volta. Desligado, fechar fecha de verdade.
-        let entity = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
-            entity
-                .update(cx, |this, _| {
-                    if this.close_to_tray && !this.quit_requested {
-                        windows::esconder_janela();
-                        log_line("janela escondida na bandeja");
-                        false
-                    } else {
+        // traz de volta, processo vivo. Desligado, fechar fecha
+        // de verdade. Registrado uma vez só, e os dois
+        // caminhos vão para o log: sumir sem linha no log é o
+        // defeito que estamos caçando.
+        if !self.should_close_registered {
+            self.should_close_registered = true;
+            let entity = cx.entity().downgrade();
+            window.on_window_should_close(cx, move |_, cx| {
+                entity
+                    .update(cx, |this, _| {
+                        if this.close_to_tray && !this.quit_requested {
+                            windows::esconder_janela();
+                            log_line(
+                                "fechar pedido: janela escondida na bandeja, processo continua vivo",
+                            );
+                            false
+                        } else {
+                            this.install_update_if_ready("fechando o Toma");
+                            marcar_motivo_saida(if this.quit_requested {
+                                "fechar a janela depois de sair pedido"
+                            } else {
+                                "fechamento normal pela janela, fechar para a bandeja desligado"
+                            });
+                            true
+                        }
+                    })
+                    .unwrap_or_else(|_| {
+                        marcar_motivo_saida(
+                            "fechar a janela com a entidade já encerrada, fechamento liberado",
+                        );
                         true
-                    }
-                })
-                .unwrap_or(true)
-        });
+                    })
+            });
+        }
         let screen = match self.tab {
             Tab::Record => self.record_screen(cx).into_any_element(),
             Tab::Tuner => self.tuner_screen(cx),
@@ -7788,6 +8654,7 @@ impl Render for Toma {
             .text_color(rgb(TEXT))
             .text_size(px(13.))
             .id("root")
+            .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 let key = event.keystroke.key.as_str();
                 if key == "escape" {
@@ -7802,6 +8669,7 @@ impl Render for Toma {
                     this.details_target = None;
                     this.name_prompt = None;
                     this.text_focus = 0;
+                    this.text_anchor = None;
                     cx.notify();
                     return;
                 }
@@ -7822,28 +8690,172 @@ impl Render for Toma {
                     }
                     return;
                 }
-                let target: Option<&mut String> = match this.text_focus {
-                    1 => Some(&mut this.library_search),
-                    2 => this.rename_target.as_mut().map(|r| &mut r.1),
-                    3 => this.name_prompt.as_mut().map(|r| &mut r.1),
-                    4 => Some(&mut this.folder_edit),
-                    _ => None,
+                // Edição de verdade no campo ativo: cursor,
+                // seleção com Shift, Ctrl+A/C/X/V, setas,
+                // Home/End, Delete e Backspace. Enter confirma.
+                let modifiers = event.keystroke.modifiers;
+                let mut cursor = this.text_cursor;
+                let mut anchor = this.text_anchor;
+                let mut confirm = false;
+                let mut copied: Option<String> = None;
+                let paste = if modifiers.control && key == "v" {
+                    cx.read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .map(|text| {
+                            text.chars()
+                                .filter(|c| !c.is_control())
+                                .collect::<String>()
+                        })
+                } else {
+                    None
                 };
-                if let Some(text) = target {
-                    if key == "backspace" {
-                        text.pop();
-                    } else if key == "enter" {
-                        if this.text_focus == 2 { this.rename_library_file(); }
-                        else if this.text_focus == 3 { this.confirm_name_prompt(); }
-                        else if this.text_focus == 4 { this.apply_folder_edit(); this.text_focus = 0; }
-                        else { this.text_focus = 0; }
-                    } else if let Some(ch) = &event.keystroke.key_char {
-                        if ch.chars().all(|c| !c.is_control()) {
-                            text.push_str(ch);
+                {
+                    let target: Option<&mut String> = match this.text_focus {
+                        1 => Some(&mut this.library_search),
+                        2 => this.rename_target.as_mut().map(|r| &mut r.1),
+                        3 => this.name_prompt.as_mut().map(|r| &mut r.1),
+                        4 => Some(&mut this.folder_edit),
+                        _ => None,
+                    };
+                    if let Some(text) = target {
+                        cursor = cursor.min(text.len());
+                        while cursor > 0 && !text.is_char_boundary(cursor) {
+                            cursor -= 1;
+                        }
+                        let selection = anchor
+                            .filter(|a| *a != cursor)
+                            .map(|a| (a.min(cursor).min(text.len()), a.max(cursor).min(text.len())));
+                        let delete_selection = |text: &mut String,
+                                                cursor: &mut usize,
+                                                anchor: &mut Option<usize>|
+                         -> bool {
+                            if let Some(a) = *anchor {
+                                if a != *cursor {
+                                    let start = a.min(*cursor).min(text.len());
+                                    let end = a.max(*cursor).min(text.len());
+                                    text.replace_range(start..end, "");
+                                    *cursor = start;
+                                    *anchor = None;
+                                    return true;
+                                }
+                            }
+                            false
+                        };
+                        if key == "enter" {
+                            confirm = true;
+                        } else if modifiers.control && key == "a" {
+                            anchor = Some(0);
+                            cursor = text.len();
+                        } else if modifiers.control && (key == "c" || key == "x") {
+                            if let Some((start, end)) = selection {
+                                copied = Some(text[start..end].to_string());
+                                if key == "x" {
+                                    delete_selection(text, &mut cursor, &mut anchor);
+                                }
+                            }
+                        } else if let Some(pasted) = paste {
+                            if !pasted.is_empty() {
+                                delete_selection(text, &mut cursor, &mut anchor);
+                                text.insert_str(cursor, &pasted);
+                                cursor += pasted.len();
+                                anchor = None;
+                            }
+                        } else if key == "backspace" {
+                            if !delete_selection(text, &mut cursor, &mut anchor) && cursor > 0 {
+                                let prev = text[..cursor]
+                                    .char_indices()
+                                    .next_back()
+                                    .map(|(i, _)| i)
+                                    .unwrap_or(0);
+                                text.replace_range(prev..cursor, "");
+                                cursor = prev;
+                            }
+                        } else if key == "delete" {
+                            if !delete_selection(text, &mut cursor, &mut anchor)
+                                && cursor < text.len()
+                            {
+                                let next = text[cursor..]
+                                    .char_indices()
+                                    .nth(1)
+                                    .map(|(i, _)| cursor + i)
+                                    .unwrap_or(text.len());
+                                text.replace_range(cursor..next, "");
+                            }
+                        } else if key == "left" || key == "right" || key == "home" || key == "end" {
+                            if modifiers.shift && anchor.is_none() {
+                                anchor = Some(cursor);
+                            }
+                            cursor = match key {
+                                "home" => 0,
+                                "end" => text.len(),
+                                "left" => {
+                                    if !modifiers.shift {
+                                        if let Some((start, _)) = selection {
+                                            anchor = None;
+                                            start
+                                        } else {
+                                            text[..cursor]
+                                                .char_indices()
+                                                .next_back()
+                                                .map(|(i, _)| i)
+                                                .unwrap_or(0)
+                                        }
+                                    } else {
+                                        text[..cursor]
+                                            .char_indices()
+                                            .next_back()
+                                            .map(|(i, _)| i)
+                                            .unwrap_or(0)
+                                    }
+                                }
+                                _ => {
+                                    if !modifiers.shift {
+                                        if let Some((_, end)) = selection {
+                                            anchor = None;
+                                            end
+                                        } else {
+                                            text[cursor..]
+                                                .char_indices()
+                                                .nth(1)
+                                                .map(|(i, _)| cursor + i)
+                                                .unwrap_or(text.len())
+                                        }
+                                    } else {
+                                        text[cursor..]
+                                            .char_indices()
+                                            .nth(1)
+                                            .map(|(i, _)| cursor + i)
+                                            .unwrap_or(text.len())
+                                    }
+                                }
+                            };
+                            if !modifiers.shift {
+                                anchor = None;
+                            }
+                        } else if !modifiers.control && !modifiers.alt {
+                            if let Some(ch) = &event.keystroke.key_char {
+                                if ch.chars().all(|c| !c.is_control()) {
+                                    delete_selection(text, &mut cursor, &mut anchor);
+                                    text.insert_str(cursor, ch);
+                                    cursor += ch.len();
+                                    anchor = None;
+                                }
+                            }
                         }
                     }
-                    cx.notify();
                 }
+                this.text_cursor = cursor;
+                this.text_anchor = anchor;
+                if let Some(copied) = copied {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copied));
+                }
+                if confirm {
+                    if this.text_focus == 2 { this.rename_library_file(); }
+                    else if this.text_focus == 3 { this.confirm_name_prompt(); }
+                    else if this.text_focus == 4 { this.apply_folder_edit(); this.text_focus = 0; }
+                    else { this.text_focus = 0; }
+                }
+                cx.notify();
             }))
             // Menu superior.
             .child(
@@ -8023,15 +9035,19 @@ impl Render for Toma {
 
 fn main() {
     install_panic_hook();
-    log_line("Toma abriu");
+    windows::instalar_log_de_sinal();
+    log_line(&format!("Toma abriu, versão {}", toma_core::VERSION));
     windows::preparar_gpui_windows();
     if !windows::instancia_unica() {
         // Segunda abertura: a primeira instância fica com a
-        // janela. Sinalizar e trazer para frente entra junto
-        // da bandeja, testado no Windows real.
+        // janela e recebe o sinal para trazer para frente.
+        // Esta encerra com o motivo no log, nunca calada.
+        marcar_motivo_saida("segunda instância, a primeira fica com a janela");
+        log_line(&format!("Toma encerrou: {}", motivo_saida()));
         return;
     }
-    Application::new().run(|cx: &mut App| {
+    let resultado = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Application::new().run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
         cx.open_window(
             WindowOptions {
@@ -8050,14 +9066,126 @@ fn main() {
             |_, cx| cx.new(Toma::new),
         )
         .expect("abrir a janela do Toma");
-        // Fechar a janela fecha de verdade: captura, retorno e
-        // ffmpeg encerram com o processo, sem reaparecer sozinho
-        // e sem moldura fantasma. Bandeja é fase própria.
+        // Janela destruída encerra de verdade: captura,
+        // retorno e ffmpeg encerram com o processo. Esconder
+        // para a bandeja não passa por aqui, a janela não é
+        // destruída, só some.
         cx.on_window_closed(|cx| {
-            log_line("janela fechada, encerrando o Toma");
+            marcar_motivo_saida("janela principal destruída, encerrando o Toma");
             cx.quit();
         })
         .detach();
         cx.activate(true);
-    });
+        })
+    }));
+    if resultado.is_err() {
+        marcar_motivo_saida("pânico no laço principal, ver a linha de pânico acima");
+    }
+    log_line(&format!("Toma encerrou: {}", motivo_saida()));
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn manter_pareamento_ida_e_volta_na_config() {
+        let mut cfg = Config::default();
+        cfg.direct_keep_pairing = true;
+        cfg.direct_pairing_code = Some("234567".to_string());
+        cfg.direct_pairing_name = Some("Galaxy S25+".to_string());
+        cfg.direct_camera = true;
+        let text = config_to_text(&cfg);
+        assert!(text.contains("direct_keep_pairing=1\n"));
+        let loaded = parse_config(&text);
+        assert!(loaded.direct_keep_pairing);
+        assert_eq!(loaded.direct_pairing_code.as_deref(), Some("234567"));
+        assert_eq!(loaded.direct_pairing_name.as_deref(), Some("Galaxy S25+"));
+        assert!(loaded.direct_camera);
+    }
+
+    #[test]
+    fn desligado_apaga_codigo_e_nome_guardados() {
+        // Config antiga ou editada à mão com código guardado
+        // e o interruptor desligado: leitura apaga e a
+        // gravação seguinte não escreve o código de volta.
+        let loaded = parse_config(
+            "direct_keep_pairing=0\ndirect_pairing_code=234567\ndirect_pairing_name=Galaxy S25+\n",
+        );
+        assert!(!loaded.direct_keep_pairing);
+        assert_eq!(loaded.direct_pairing_code, None);
+        assert_eq!(loaded.direct_pairing_name, None);
+        let text = config_to_text(&loaded);
+        assert!(text.contains("direct_pairing_code=\n"), "{text}");
+        assert!(!text.contains("234567"), "código apagado não volta: {text}");
+
+        // Mesmo com os campos preenchidos na memória,
+        // desligado grava vazio.
+        let mut cfg = Config::default();
+        cfg.direct_pairing_code = Some("234567".to_string());
+        cfg.direct_pairing_name = Some("Galaxy S25+".to_string());
+        let text = config_to_text(&cfg);
+        assert!(!text.contains("234567"));
+        assert!(!text.contains("Galaxy S25+"));
+    }
+
+    #[test]
+    fn codigo_guardado_invalido_e_recusado() {
+        for code in ["12345", "1234567", "abcdef", "23456a", ""] {
+            let loaded = parse_config(&format!(
+                "direct_keep_pairing=1\ndirect_pairing_code={code}\ndirect_pairing_name=Galaxy S25+\n"
+            ));
+            assert_eq!(loaded.direct_pairing_code, None, "código {code:?}");
+            assert_eq!(loaded.direct_pairing_name, None, "nome sem código sai junto");
+        }
+        assert!(valid_pairing_code("000000"));
+        assert!(!valid_pairing_code("00000"));
+        // Nome com controle é limpo e nome vazio vira nada.
+        assert_eq!(
+            clean_pairing_name("Galaxy\u{7} S25+").as_deref(),
+            Some("Galaxy S25+")
+        );
+        assert_eq!(clean_pairing_name("   "), None);
+    }
+
+
+    #[test]
+    fn compensacao_de_afinacao_ida_e_volta_na_config() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.tank_pitch_semitones, 0.0, "desligado em 0 por padrão");
+        assert_eq!(cfg.tank_pitch_cents, 0);
+        cfg.tank_pitch_semitones = 1.0;
+        cfg.tank_pitch_cents = -15;
+        let loaded = parse_config(&config_to_text(&cfg));
+        assert_eq!(loaded.tank_pitch_semitones, 1.0);
+        assert_eq!(loaded.tank_pitch_cents, -15);
+        // Fora da faixa é preso no limite, nunca quebra.
+        let loaded = parse_config("tank_pitch_semitones=9\ntank_pitch_cents=900\n");
+        assert_eq!(loaded.tank_pitch_semitones, 2.0);
+        assert_eq!(loaded.tank_pitch_cents, 50);
+        let loaded = parse_config("tank_pitch_semitones=-9\ntank_pitch_cents=-900\n");
+        assert_eq!(loaded.tank_pitch_semitones, -2.0);
+        assert_eq!(loaded.tank_pitch_cents, -50);
+    }
+
+
+    #[test]
+    fn atualizacao_automatica_ida_e_volta_na_config() {
+        let mut cfg = Config::default();
+        assert!(!cfg.auto_update, "desligada por padrão, manual como antes");
+        cfg.auto_update = true;
+        let loaded = parse_config(&config_to_text(&cfg));
+        assert!(loaded.auto_update);
+        let loaded = parse_config("auto_update=0\n");
+        assert!(!loaded.auto_update);
+    }
+
+    #[test]
+    fn config_antiga_sem_pareamento_guardado() {
+        let loaded = parse_config("direct_camera=1\ncamera_on_launch=0\n");
+        assert!(loaded.direct_camera);
+        assert!(!loaded.direct_keep_pairing);
+        assert_eq!(loaded.direct_pairing_code, None);
+        assert_eq!(loaded.direct_pairing_name, None);
+    }
 }

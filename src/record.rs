@@ -284,7 +284,8 @@ impl VideoPipe {
 
 /// Papel de cada faixa de áudio no mux. É isto que decide
 /// quem entra na mistura e quem pode receber clareza ou
-/// limpeza: só a voz, nunca o Tank-G.
+/// limpeza, só a voz, e compensação de afinação, só o
+/// Tank-G e só na cópia da mistura.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AudioRole {
     Tank,
@@ -313,6 +314,10 @@ pub struct MixPlan {
     pub inputs: Vec<usize>,
     pub filter: Option<String>,
     pub clarity_index: Option<usize>,
+    /// Faixa do Tank-G cuja cópia da mistura recebe a
+    /// compensação de afinação. A faixa separada continua
+    /// sendo o arquivo original, fiel byte a byte.
+    pub pitch_index: Option<usize>,
 }
 
 pub fn mix_plan(
@@ -320,12 +325,18 @@ pub fn mix_plan(
     audio_offset: usize,
     mix_cleanup: bool,
     clarity_on: bool,
+    pitch_on: bool,
 ) -> MixPlan {
     let broadcast = roles.iter().position(|r| *r == AudioRole::VoiceBroadcast);
     let raw = roles.iter().position(|r| *r == AudioRole::VoiceRaw);
     let voice = broadcast.or(raw);
     let clarity_index = if clarity_on && broadcast.is_none() {
         raw
+    } else {
+        None
+    };
+    let pitch_index = if pitch_on {
+        roles.iter().position(|r| *r == AudioRole::Tank)
     } else {
         None
     };
@@ -375,6 +386,7 @@ pub fn mix_plan(
         inputs,
         filter,
         clarity_index,
+        pitch_index,
     }
 }
 
@@ -514,6 +526,19 @@ fn clarity_wav(
     Ok(out)
 }
 
+/// Gera a cópia do Tank-G com compensação de afinação
+/// para a mistura, ao lado do WAV fiel. O fiel não é
+/// tocado: ele continua sendo a faixa separada, e o atraso
+/// do processamento é compensado no comprimento exato.
+fn pitch_wav(raw_path: &Path, semitones: f32, cents: i32) -> Result<PathBuf, String> {
+    let (rate, stereo) = read_wav_stereo(raw_path)?;
+    let processed =
+        toma_core::PitchShifter::process_stereo_exact(&stereo, rate, semitones, cents);
+    let out = raw_path.with_file_name("tank-g-afinacao.wav");
+    write_wav_stereo(&out, rate, &processed)?;
+    Ok(out)
+}
+
 fn append_log(log_path: Option<&Path>, message: &str) {
     if let Some(path) = log_path {
         if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -532,7 +557,10 @@ fn append_log(log_path: Option<&Path>, message: &str) {
 /// A clareza de voz, quando ligada, processa só a cópia da
 /// voz crua que entra na mistura, com latência compensada;
 /// a faixa separada continua crua e o Tank-G nunca passa
-/// por clareza nem pela limpeza leve.
+/// por clareza nem pela limpeza leve. A compensação de
+/// afinação, quando ligada, processa só a cópia do Tank-G
+/// que entra na mistura; a faixa separada do Tank-G
+/// continua fiel byte a byte.
 pub fn mux_mkv(
     video: &Path,
     audios: &[MuxAudio],
@@ -540,6 +568,7 @@ pub fn mux_mkv(
     log_path: Option<&Path>,
     mix_cleanup: bool,
     clarity: Option<(f32, toma_core::VoiceClarityModel)>,
+    pitch: Option<(f32, i32)>,
 ) -> Result<(), String> {
     let ffmpeg = find_ffmpeg().ok_or(
         "ffmpeg.exe não encontrado ao lado do Toma. Extraia o zip inteiro e abra o Toma de dentro da pasta.",
@@ -553,7 +582,7 @@ pub fn mux_mkv(
     }
     let audio_offset = if has_video { 1 } else { 0 };
     let roles: Vec<AudioRole> = audios.iter().map(|a| a.role).collect();
-    let plan = mix_plan(&roles, audio_offset, mix_cleanup, clarity.is_some());
+    let plan = mix_plan(&roles, audio_offset, mix_cleanup, clarity.is_some(), pitch.is_some());
 
     // Cópia da voz com clareza só para a mistura. Falha aqui
     // não perde a gravação: mistura usa a voz crua e o log
@@ -585,40 +614,72 @@ pub fn mux_mkv(
         }
     }
 
+    // Cópia do Tank-G com compensação de afinação só para
+    // a mistura. Falha aqui não perde a gravação: mistura
+    // usa o Tank-G fiel e o log conta o motivo.
+    if let (Some(index), Some((semitones, cents))) = (plan.pitch_index, pitch) {
+        match pitch_wav(&audios[index].path, semitones, cents) {
+            Ok(path) => {
+                append_log(
+                    log_path,
+                    &format!(
+                        "compensação de afinação na mistura: {semitones:+} semitons e {cents:+} cents, ouvir {} do tocado, atraso de {} ms compensado, faixa do Tank-G intacta",
+                        if semitones > 0.0 || (semitones == 0.0 && cents > 0) {
+                            "acima"
+                        } else {
+                            "abaixo"
+                        },
+                        toma_core::pitch_latency_ms(44_100)
+                    ),
+                );
+                mix_paths[index] = path;
+            }
+            Err(message) => {
+                append_log(
+                    log_path,
+                    &format!(
+                        "compensação de afinação falhou, mistura com Tank-G fiel: {message}"
+                    ),
+                );
+            }
+        }
+    }
+
     let mut cmd = Command::new(&ffmpeg);
     no_window(&mut cmd);
     cmd.args(["-hide_banner", "-y"]);
     if has_video {
         cmd.arg("-i").arg(video);
     }
-    // Entradas na ordem das faixas separadas, mas a entrada da
-    // voz da mistura pode ser a cópia com clareza. Para a
-    // faixa separada continuar crua, a cópia entra como
-    // entrada extra no fim e o filtro aponta para ela.
+    // Entradas na ordem das faixas separadas, mas a entrada
+    // da mistura pode ser cópia processada, voz com clareza
+    // ou Tank-G com compensação de afinação. Para a faixa
+    // separada continuar fiel, cada cópia entra como entrada
+    // extra no fim e o filtro aponta para ela.
     for audio in audios {
         cmd.arg("-i").arg(&audio.path);
     }
-    let clarity_input = if plan.clarity_index.is_some()
-        && mix_paths[plan.clarity_index.unwrap()] != audios[plan.clarity_index.unwrap()].path
-    {
-        cmd.arg("-i").arg(&mix_paths[plan.clarity_index.unwrap()]);
-        Some(audio_offset + audios.len())
+    let mut extra_inputs: Vec<(usize, usize)> = Vec::new();
+    for index in [plan.clarity_index, plan.pitch_index].into_iter().flatten() {
+        if mix_paths[index] != audios[index].path {
+            cmd.arg("-i").arg(&mix_paths[index]);
+            extra_inputs.push((index, audio_offset + audios.len() + extra_inputs.len()));
+        }
+    }
+    let plan = if extra_inputs.is_empty() {
+        plan
     } else {
-        None
-    };
-    let plan = if let Some(extra) = clarity_input {
-        // Reaponta o filtro da voz para a entrada extra.
-        let index = plan.clarity_index.unwrap();
+        // Reaponta o filtro de cada cópia para a entrada extra.
         let mut filter = plan.filter.clone();
         if let Some(graph) = &mut filter {
-            *graph = graph.replace(
-                &format!("[{}:a]", index + audio_offset),
-                &format!("[{extra}:a]"),
-            );
+            for (index, extra) in &extra_inputs {
+                *graph = graph.replace(
+                    &format!("[{}:a]", index + audio_offset),
+                    &format!("[{extra}:a]"),
+                );
+            }
         }
         MixPlan { filter, ..plan }
-    } else {
-        plan
     };
     if let Some(graph) = &plan.filter {
         cmd.args(["-filter_complex", graph]);
@@ -635,8 +696,10 @@ pub fn mux_mkv(
             &format!("title={}", crate::i18n::t("Mistura")),
         ]);
     } else if let Some(index) = plan.inputs.first() {
-        let source = if Some(*index) == plan.clarity_index {
-            clarity_input.unwrap_or(index + audio_offset)
+        let source = if let Some((_, extra)) =
+            extra_inputs.iter().find(|(i, _)| i == index)
+        {
+            *extra
         } else {
             index + audio_offset
         };
@@ -719,6 +782,7 @@ mod tests {
             None,
             false,
             None,
+            None,
         );
         assert!(mux.is_err());
         std::env::remove_var("TOMA_FFMPEG");
@@ -761,19 +825,19 @@ mod tests {
         use AudioRole::*;
         // Tank-G e voz crua com limpeza: o filtro de limpeza
         // só na entrada da voz, Tank-G com anull.
-        let plan = mix_plan(&[Tank, VoiceRaw], 1, true, false);
+        let plan = mix_plan(&[Tank, VoiceRaw], 1, true, false, false);
         assert_eq!(plan.inputs, vec![0, 1]);
         let graph = plan.filter.unwrap();
         assert!(graph.contains("[1:a]anull[m0]"), "{graph}");
         assert!(graph.contains("[2:a]highpass"), "{graph}");
         // Só Tank-G com limpeza ligada: nenhuma limpeza, era
         // o erro de alcançar a guitarra.
-        let plan = mix_plan(&[Tank], 1, true, false);
+        let plan = mix_plan(&[Tank], 1, true, false, false);
         assert_eq!(plan.filter, None);
         assert_eq!(plan.clarity_index, None);
         // Broadcast e voz crua: mistura usa só o Broadcast,
         // clareza não empilha e limpeza não alcança ninguém.
-        let plan = mix_plan(&[Tank, VoiceBroadcast, VoiceRaw], 1, true, true);
+        let plan = mix_plan(&[Tank, VoiceBroadcast, VoiceRaw], 1, true, true, false);
         assert_eq!(plan.inputs, vec![0, 1]);
         assert_eq!(plan.clarity_index, None);
         let graph = plan.filter.unwrap();
@@ -781,15 +845,59 @@ mod tests {
         assert!(!graph.contains("[3:a]"), "{graph}");
         // Voz crua com clareza: clareza na voz e limpeza não
         // empilha por cima.
-        let plan = mix_plan(&[Tank, VoiceRaw], 1, true, true);
+        let plan = mix_plan(&[Tank, VoiceRaw], 1, true, true, false);
         assert_eq!(plan.clarity_index, Some(1));
         assert!(!plan.filter.unwrap().contains("highpass"));
         // Só voz crua com clareza: mistura é a cópia
         // processada, sem filtro.
-        let plan = mix_plan(&[VoiceRaw], 0, false, true);
+        let plan = mix_plan(&[VoiceRaw], 0, false, true, false);
         assert_eq!(plan.inputs, vec![0]);
         assert_eq!(plan.clarity_index, Some(0));
         assert_eq!(plan.filter, None);
+    }
+
+
+    #[test]
+    fn compensacao_so_na_copia_do_tank_g_da_mistura() {
+        use AudioRole::*;
+        // Ligada com Tank-G e voz: pitch só no Tank-G,
+        // clareza continua só na voz, sem empilhar.
+        let plan = mix_plan(&[Tank, VoiceRaw], 1, false, true, true);
+        assert_eq!(plan.pitch_index, Some(0));
+        assert_eq!(plan.clarity_index, Some(1));
+        // Sem Tank-G não há compensação, mesmo ligada.
+        let plan = mix_plan(&[VoiceRaw], 0, false, false, true);
+        assert_eq!(plan.pitch_index, None);
+        // Desligada não aponta para ninguém.
+        let plan = mix_plan(&[Tank, VoiceRaw], 1, false, false, false);
+        assert_eq!(plan.pitch_index, None);
+    }
+
+    #[test]
+    fn wav_do_tank_g_desloca_e_fiel_fica_intacto() {
+        let dir = std::env::temp_dir().join(format!("toma-afinacao-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let raw = dir.join("tank-g.wav");
+        let mut stereo = Vec::new();
+        for f in 0..44_100 {
+            let t = f as f32 / 44_100.0;
+            let v = (2.0 * std::f32::consts::PI * 220.0 * t).sin() * 0.3;
+            stereo.push(v);
+            stereo.push(v);
+        }
+        write_wav_stereo(&raw, 44_100, &stereo).unwrap();
+        let before = std::fs::read(&raw).unwrap();
+        let processed = pitch_wav(&raw, 1.0, 0).unwrap();
+        assert_eq!(
+            std::fs::read(&raw).unwrap(),
+            before,
+            "faixa separada fiel byte a byte"
+        );
+        let (rate, out) = read_wav_stereo(&processed).unwrap();
+        assert_eq!(rate, 44_100);
+        assert_eq!(out.len(), stereo.len(), "mesmo comprimento, atraso compensado");
+        assert_ne!(out, stereo, "cópia da mistura deslocada de verdade");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

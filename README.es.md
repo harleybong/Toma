@@ -4,7 +4,7 @@
 
 Grabadora de video y audio para Windows, escrita en Rust con interfaz GPUI. El nombre viene de la toma de cine: cada grabación es una toma, con video y sonido en pistas separadas para editar después sin perder nada.
 
-Versión actual: **1.5.1**
+Versión actual: **1.5.2**
 
 ![Pantalla de grabación de Toma](https://github.com/harleybong/toma/releases/latest/download/toma-gravar.png)
 
@@ -12,7 +12,7 @@ Versión actual: **1.5.1**
 
 ## Qué hace
 
-- Graba video de cualquier cámara de Windows, incluido un teléfono conectado por la Cámara Virtual de Windows (por ejemplo un Galaxy S25+), una webcam común y la cámara virtual de NVIDIA Broadcast.
+- Graba video de cualquier cámara de Windows, incluido un teléfono conectado por la Cámara Virtual de Windows (por ejemplo un Galaxy S25+), una webcam común y la cámara virtual de NVIDIA Broadcast. También recibe la cámara directa del celular por la red local en H.265 o H.264, con emparejamiento por QR o código de 6 dígitos y opción de mantener el emparejamiento para reconectar sin código nuevo, sin depender de la Cámara Virtual de Windows.
 - Graba cada fuente de audio en su propia pista FLAC sin pérdida dentro de un archivo MKV: pista de mezcla lista para ver, pista de guitarra, pista de voz cruda y, cuando se usa, pista de voz procesada por NVIDIA Broadcast.
 - Codifica el vídeo por hardware con NVIDIA NVENC, AMD AMF o Intel Quick Sync, H.264 y H.265 donde la computadora lo soporte, probando cada uno de verdad al abrir y eligiendo solo el mejor disponible. La elección manual guardada se respeta cuando todavía funciona; sin hardware, reserva x264 o x265 por programa con aviso.
 - Muestra vista previa en vivo y un mezclador vertical con faders, medidores de pico con aviso de clipping y silencio por pista.
@@ -48,10 +48,10 @@ Si usas NVIDIA Broadcast, Toma detecta sus dispositivos virtuales oficiales por 
 
 ## Cómo descargar
 
-En la página de releases de este repositorio, descarga la versión 1.5.1:
+En la página de releases de este repositorio, descarga la versión 1.5.2:
 
-- `Toma-1.5.1.zip`: paquete completo, con el instalador, la aplicación y FFmpeg. Extrae el zip entero en una carpeta y abre `Toma-Instalador.exe`.
-- `Toma-1.5.1-instalador.exe`: el instalador solo. Busca `Toma.exe` y `ffmpeg.exe` a su lado, así que para la mayoría de la gente el zip completo es el camino correcto.
+- `Toma-1.5.2.zip`: paquete completo, con el instalador, la aplicación y FFmpeg. Extrae el zip entero en una carpeta y abre `Toma-Instalador.exe`.
+- `Toma-1.5.2-instalador.exe`: el instalador solo. Busca `Toma.exe` y `ffmpeg.exe` a su lado, así que para la mayoría de la gente el zip completo es el camino correcto.
 
 ![Instalador de Toma](https://github.com/harleybong/toma/releases/latest/download/toma-instalador.png)
 
