@@ -1,0 +1,122 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      TAG: v1.5.1
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Decodificar ícone e imagens
+        shell: pwsh
+        run: |
+          foreach ($f in @("assets/toma.ico","assets/toma-1024.png","docs/toma-gravar.png","docs/toma-instalador.png","crates/toma-core/vendor/filtrovoz/modelo.bin")) {
+            [IO.File]::WriteAllBytes($f, [Convert]::FromBase64String((Get-Content "$f.b64" -Raw)))
+          }
+
+      - name: Instalar Rust estável
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache de compilação
+        uses: Swatinem/rust-cache@v2
+
+      - name: Testes do núcleo
+        run: cargo test -p toma-core --release
+
+      - name: Compilar aplicativo
+        run: cargo build --release -p toma
+
+      # O instalador embute a carga comprimida: Toma.exe, ffmpeg.exe
+      # oficial da gyan.dev sem modificação, licença, LEIA-ME e ícone.
+      # Por isso o ffmpeg entra antes de compilar o instalador.
+      - name: Baixar FFmpeg oficial e montar carga
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-extract
+          $exe = Get-ChildItem ffmpeg-extract -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          $lic = Get-ChildItem ffmpeg-extract -Recurse -Filter LICENSE | Select-Object -First 1
+          New-Item -ItemType Directory -Force payload | Out-Null
+          Copy-Item target/release/Toma.exe payload/
+          Copy-Item $exe.FullName payload/ffmpeg.exe
+          Copy-Item $lic.FullName payload/FFMPEG-LICENSE.txt
+          Copy-Item LEIA-ME.txt payload/
+          Copy-Item NNNOISELESS-LICENSE.txt payload/
+          Copy-Item FILTROVOZ-LICENSE.txt payload/
+          Copy-Item assets/toma-1024.png payload/toma-icone.png
+
+      - name: Compilar instalador com carga embutida
+        shell: pwsh
+        env:
+          TOMA_PAYLOAD_DIR: ${{ github.workspace }}/payload
+        run: cargo build --release -p toma-installer
+
+      - name: Montar instalador e zip da versão
+        shell: pwsh
+        run: |
+          $version = $env:TAG -replace '^v', ''
+          New-Item -ItemType Directory -Force dist/pacote | Out-Null
+          Copy-Item payload/* dist/pacote/
+          Copy-Item target/release/Toma-Instalador.exe dist/pacote/
+          Copy-Item target/release/Toma-Instalador.exe "dist/Toma-$version-instalador.exe"
+          Compress-Archive -Path dist/pacote/* -DestinationPath "dist/Toma-$version.zip" -Force
+          Get-ChildItem dist
+
+      - name: Descrição e tópicos
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          gh api -X PATCH repos/$env:GITHUB_REPOSITORY -f description="Gravador de vídeo e áudio em Rust para PC, câmera do celular sem depender do Windows, Tank-G e microfone em faixas separadas em MKV" | Out-Null
+          gh api -X PUT repos/$env:GITHUB_REPOSITORY/topics -f names[]=rust -f names[]=windows -f names[]=recorder -f names[]=video -f names[]=audio -f names[]=guitar -f names[]=android-camera | Out-Null
+
+      - name: Publicar na release da tag
+        shell: pwsh
+        run: |
+          $version = $env:TAG -replace '^v', ''
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:TAG --title "Toma $version" --generate-notes
+          }
+          gh release upload $env:TAG "dist/Toma-$version-instalador.exe" "dist/Toma-$version.zip" docs/toma-gravar.png docs/toma-instalador.png --clobber
+
+  android:
+    runs-on: ubuntu-latest
+    env:
+      TAG: v1.5.1
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Decodificar ícones
+        run: |
+          python3 - <<'PY'
+          import base64, pathlib
+          for f in pathlib.Path("android").rglob("*.b64"):
+              pathlib.Path(str(f)[:-4]).write_bytes(base64.b64decode(f.read_text()))
+          PY
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Compilar companheiro
+        working-directory: android
+        run: bash gradlew assembleDebug
+      - name: Montar zip do companheiro
+        run: |
+          mkdir -p dist/companion
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/companion/Toma-Camera.apk
+          printf 'Toma Câmera 1.1.1\nInstale o APK, permita a câmera e leia o QR em Parear celular no Toma.\n' > dist/companion/LEIA-ME.txt
+          cd dist/companion && zip -r ../Toma-Camera-1.1.1.zip .
+      - name: Publicar companheiro na release
+        run: |
+          for i in $(seq 1 30); do gh release view "$TAG" >/dev/null 2>&1 && break; sleep 20; done
+          gh release upload "$TAG" dist/Toma-Camera-1.1.1.zip --clobber

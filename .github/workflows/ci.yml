@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Decodificar ícone e imagens
+        shell: pwsh
+        run: |
+          foreach ($f in @("assets/toma.ico","assets/toma-1024.png","docs/toma-gravar.png","docs/toma-instalador.png","crates/toma-core/vendor/filtrovoz/modelo.bin")) {
+            [IO.File]::WriteAllBytes($f, [Convert]::FromBase64String((Get-Content "$f.b64" -Raw)))
+          }
+
+      - name: Instalar Rust estável
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache de compilação
+        uses: Swatinem/rust-cache@v2
+
+      - name: Testes do núcleo
+        run: cargo test -p toma-core --release
+
+      - name: Compilar aplicativo
+        run: cargo build --release -p toma
+
+      # O instalador embute a carga comprimida: Toma.exe, ffmpeg.exe
+      # oficial da gyan.dev sem modificação, licença, LEIA-ME e ícone.
+      # Por isso o ffmpeg entra antes de compilar o instalador.
+      - name: Baixar FFmpeg oficial e montar carga
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-extract
+          $exe = Get-ChildItem ffmpeg-extract -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          $lic = Get-ChildItem ffmpeg-extract -Recurse -Filter LICENSE | Select-Object -First 1
+          New-Item -ItemType Directory -Force payload | Out-Null
+          Copy-Item target/release/Toma.exe payload/
+          Copy-Item $exe.FullName payload/ffmpeg.exe
+          Copy-Item $lic.FullName payload/FFMPEG-LICENSE.txt
+          Copy-Item LEIA-ME.txt payload/
+          Copy-Item NNNOISELESS-LICENSE.txt payload/
+          Copy-Item FILTROVOZ-LICENSE.txt payload/
+          Copy-Item assets/toma-1024.png payload/toma-icone.png
+
+      - name: Compilar instalador com carga embutida
+        shell: pwsh
+        env:
+          TOMA_PAYLOAD_DIR: ${{ github.workspace }}/payload
+        run: cargo build --release -p toma-installer
+
+      - name: Montar pacote
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/pacote | Out-Null
+          Copy-Item payload/* dist/pacote/
+          Copy-Item target/release/Toma-Instalador.exe dist/pacote/
+          Get-ChildItem dist/pacote
+
+      - name: Guardar pacote como artefato
+        uses: actions/upload-artifact@v4
+        with:
+          name: Toma-pacote
+          path: dist/pacote
