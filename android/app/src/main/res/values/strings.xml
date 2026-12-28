@@ -54,6 +54,9 @@
     <string name="stopped_by_pc">Turned off by the computer</string>
     <string name="stopped_by_pc_hint">The computer turned this camera off and the notification went away. It can try to turn it back on; if Android asks, open the app and resume here.</string>
     <string name="resume">Resume streaming</string>
+    <string name="reconnect">Reconnect</string>
+    <string name="disconnected">Disconnected</string>
+    <string name="reconnect_hint">Reconnects to %1$s with the saved pairing or the last session, with no new QR code and no code to type.</string>
     <string name="bitrate">Bitrate</string>
     <string name="bitrate_adaptive">Adaptive</string>
     <string name="bitrate_fixed">Fixed</string>
@@ -97,4 +100,5 @@
     <string name="update_permission_title">Allow installing updates</string>
     <string name="update_permission_message">Android needs your permission for Toma Camera to install its own updates downloaded from GitHub. You can turn this off again in Android settings whenever you want.</string>
     <string name="open_settings">Open Android settings</string>
+    <string name="fps_not_locked">Camera at %1$d fps: this lens does not lock 30, low light can lower it</string>
 </resources>

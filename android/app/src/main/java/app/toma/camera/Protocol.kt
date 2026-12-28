@@ -213,11 +213,23 @@ data class LensOption(
         return usable.maxByOrNull { it.first * it.second } ?: (640 to 360)
     }
 
-    /** Faixa de fps que contém 30 com teto o mais baixo possível. */
+    /**
+     * Faixa de fps para 30 estáveis: piso mais alto primeiro.
+     * A escolha antiga pegava o teto mais baixo e, no empate
+     * entre [15,30] e [30,30], ficava com a primeira da lista,
+     * [15,30]: em pouca luz o AE alongava a exposição e a
+     * câmera entregava 24 fps com encoder e apresentação
+     * pedindo 30. [30,30] trava o ritmo; sem ela, o piso mais
+     * alto é o mais perto de travar.
+     */
     fun fpsRange(): Pair<Int, Int>? =
         fpsRanges.filter { it.first <= Protocol.FPS && it.second >= Protocol.FPS }
-            .minByOrNull { it.second }
+            .maxWithOrNull(compareBy({ it.first }, { -it.second }))
             ?: fpsRanges.maxByOrNull { it.second }
+
+    /** Aparelho trava 30 de verdade, faixa [30,30] ou piso 30. */
+    fun locks30Fps(): Boolean =
+        fpsRanges.any { it.first >= Protocol.FPS && it.second >= Protocol.FPS }
 }
 
 /**

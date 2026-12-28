@@ -54,6 +54,9 @@
     <string name="stopped_by_pc">Desligada pelo computador</string>
     <string name="stopped_by_pc_hint">O computador desligou esta câmera e a notificação saiu. Ele pode tentar religar; se o Android pedir, abre o app e retoma aqui.</string>
     <string name="resume">Retomar transmissão</string>
+    <string name="reconnect">Reconectar</string>
+    <string name="disconnected">Desconectado</string>
+    <string name="reconnect_hint">Reconecta em %1$s com o pareamento guardado ou da última sessão, sem QR novo nem digitar o código.</string>
     <string name="bitrate">Bitrate</string>
     <string name="bitrate_adaptive">Adaptativo</string>
     <string name="bitrate_fixed">Fixo</string>
@@ -97,4 +100,5 @@
     <string name="update_permission_title">Permitir instalar atualizações</string>
     <string name="update_permission_message">O Android precisa da tua permissão para o Toma Câmera instalar as próprias atualizações baixadas do GitHub. Dá para desligar de novo nos ajustes do Android quando quiseres.</string>
     <string name="open_settings">Abrir ajustes do Android</string>
+    <string name="fps_not_locked">Câmera a %1$d fps: esta lente não trava 30, pouca luz pode baixar</string>
 </resources>

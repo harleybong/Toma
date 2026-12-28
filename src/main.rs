@@ -661,6 +661,7 @@ struct Toma {
     record_dry_tank: bool,
     tank_loopback: bool,
     tank_exclusive: bool,
+    mic_exclusive: bool,
     tank_gain_db: i32,
     mic_gain_db: i32,
     selected_camera: Option<String>,
@@ -857,6 +858,8 @@ struct Toma {
     /// cada tique nem a cada reconexão seguida.
     capture_stops_seen: [u32; 3],
     capture_reconnects_seen: [u32; 3],
+    capture_notice_at: [Option<std::time::Instant>; 3],
+    capture_notice_pending: [bool; 3],
     rec_dir: Option<PathBuf>,
     rec_audio: Vec<record::MuxAudio>,
     library: Vec<LibraryItem>,
@@ -913,6 +916,7 @@ fn open_tank(
 fn open_voice(
     selected: &Option<String>,
     devices: &[audio_win::AudioDevice],
+    exclusive: bool,
 ) -> (Option<audio_win::LiveCapture>, Option<String>) {
     let active: Vec<&audio_win::AudioDevice> = devices.iter().filter(|d| d.active).collect();
     let target: Option<String> = match selected {
@@ -924,7 +928,7 @@ fn open_voice(
             .map(|d| d.name.clone()),
     };
     match target {
-        Some(name) => match audio_win::start_capture_exact(&name, false, 48000, 16, log_line) {
+        Some(name) => match audio_win::start_capture_exact(&name, exclusive, 48000, 16, log_line) {
             Ok(c) => (Some(c), None),
             Err(e) => (None, Some(e)),
         },
@@ -949,6 +953,7 @@ fn scan_devices(
     selected_voice: &Option<String>,
     selected_camera: &Option<String>,
     exclusive: bool,
+    mic_exclusive: bool,
     manual_refresh: bool,
 ) -> Devices {
     let audio_devices = audio_win::list_capture_devices();
@@ -962,7 +967,7 @@ fn scan_devices(
         (None, None)
     };
     let (mic, voice_error) = if need_voice && audio_devices.is_some() {
-        open_voice(selected_voice, audio_slice)
+        open_voice(selected_voice, audio_slice, mic_exclusive)
     } else {
         (None, None)
     };
@@ -1078,6 +1083,7 @@ struct Config {
     dry_tank: bool,
     loopback: bool,
     exclusive: bool,
+    mic_exclusive: bool,
     tank_gain: i32,
     mic_gain: i32,
     monitor_volume: f32,
@@ -1134,6 +1140,7 @@ impl Default for Config {
             dry_tank: true,
             loopback: false,
             exclusive: true,
+            mic_exclusive: false,
             tank_gain: 0,
             mic_gain: 0,
             monitor_volume: toma_core::MONITOR_DEFAULT_VOLUME,
@@ -1217,6 +1224,7 @@ fn parse_config(text: &str) -> Config {
                 "dry_tank" => cfg.dry_tank = flag,
                 "loopback" => cfg.loopback = flag,
                 "exclusive" => cfg.exclusive = flag,
+                "mic_exclusive" => cfg.mic_exclusive = flag,
                 "tank_gain" => cfg.tank_gain = value.parse().unwrap_or(0),
                 "mic_gain" => cfg.mic_gain = value.parse().unwrap_or(0),
                 "mix_cleanup" => cfg.mix_cleanup = flag,
@@ -1304,7 +1312,7 @@ fn config_to_text(cfg: &Config) -> String {
         (String::new(), String::new())
     };
     format!(
-        "camera={}\nask_name={}\nlang={}\nencoder={}\nencoder_manual={}\nquality={}\nfolder={}\nnaming={}\nshortcut={}\nfullscreen={}\nclose_tray={}\nautostart={}\nbroadcast_voice={}\nraw_voice={}\ndry_tank={}\nloopback={}\nexclusive={}\ntank_gain={}\nmic_gain={}\nmonitor_volume={}\nmix_cleanup={}\nvoice_clarity={}\nvoice_clarity_amount={}\nvoice_clarity_model={}\ntank_pitch_semitones={}\ntank_pitch_cents={}\nauto_update={}\nlibrary_clarity_two_pass={}\nsplit_format={}\nsplit_folder={}\nsave_settings={}\ntank_device={}\nvoice_device={}\noutput_device={}\nmonitor_tank={}\nmonitor_voice={}\ntank_muted={}\nvoice_muted={}\nbroadcast_camera={}\ncamera_on_launch={}\ndirect_camera={}\ndirect_keep_pairing={}\ndirect_pairing_code={}\ndirect_pairing_name={}\ntuner_a4={}\ntuner_mode={}\ntuner_string={}\n",
+        "camera={}\nask_name={}\nlang={}\nencoder={}\nencoder_manual={}\nquality={}\nfolder={}\nnaming={}\nshortcut={}\nfullscreen={}\nclose_tray={}\nautostart={}\nbroadcast_voice={}\nraw_voice={}\ndry_tank={}\nloopback={}\nexclusive={}\nmic_exclusive={}\ntank_gain={}\nmic_gain={}\nmonitor_volume={}\nmix_cleanup={}\nvoice_clarity={}\nvoice_clarity_amount={}\nvoice_clarity_model={}\ntank_pitch_semitones={}\ntank_pitch_cents={}\nauto_update={}\nlibrary_clarity_two_pass={}\nsplit_format={}\nsplit_folder={}\nsave_settings={}\ntank_device={}\nvoice_device={}\noutput_device={}\nmonitor_tank={}\nmonitor_voice={}\ntank_muted={}\nvoice_muted={}\nbroadcast_camera={}\ncamera_on_launch={}\ndirect_camera={}\ndirect_keep_pairing={}\ndirect_pairing_code={}\ndirect_pairing_name={}\ntuner_a4={}\ntuner_mode={}\ntuner_string={}\n",
         cfg.camera.clone().unwrap_or_default(),
         b(cfg.ask_name),
         cfg.lang,
@@ -1322,6 +1330,7 @@ fn config_to_text(cfg: &Config) -> String {
         b(cfg.dry_tank),
         b(cfg.loopback),
         b(cfg.exclusive),
+        b(cfg.mic_exclusive),
         cfg.tank_gain,
         cfg.mic_gain,
         cfg.monitor_volume,
@@ -1647,6 +1656,7 @@ impl Toma {
         let initial_camera = cfg.camera.clone();
         let initial_camera_enabled = cfg.camera_on_launch && !cfg.direct_camera;
         let initial_exclusive = cfg.exclusive;
+        let initial_mic_exclusive = cfg.mic_exclusive;
         let initial_tank = cfg.tank_device.clone();
         let initial_voice = cfg.voice_device.clone();
         std::thread::spawn(move || {
@@ -1661,6 +1671,7 @@ impl Toma {
                 &initial_voice,
                 &initial_camera,
                 initial_exclusive,
+                initial_mic_exclusive,
                 false,
             );
             let _ = tx.send(devices);
@@ -1681,6 +1692,7 @@ impl Toma {
             record_dry_tank: cfg.dry_tank,
             tank_loopback: cfg.loopback,
             tank_exclusive: cfg.exclusive,
+            mic_exclusive: cfg.mic_exclusive,
             tank_gain_db: cfg.tank_gain,
             mic_gain_db: cfg.mic_gain,
             selected_camera: cfg.camera.clone(),
@@ -1803,6 +1815,8 @@ impl Toma {
             video_pump: None,
             capture_stops_seen: [0; 3],
             capture_reconnects_seen: [0; 3],
+            capture_notice_at: [None; 3],
+            capture_notice_pending: [false; 3],
             rec_dir: None,
             rec_audio: Vec::new(),
             library: Vec::new(),
@@ -1886,6 +1900,7 @@ impl Toma {
             dry_tank: self.record_dry_tank,
             loopback: self.tank_loopback,
             exclusive: self.tank_exclusive,
+            mic_exclusive: self.mic_exclusive,
             tank_gain: self.tank_gain_db,
             mic_gain: self.mic_gain_db,
             monitor_volume: self.monitor_volume,
@@ -1945,6 +1960,7 @@ impl Toma {
         self.record_dry_tank = cfg.dry_tank;
         self.tank_loopback = cfg.loopback;
         self.tank_exclusive = cfg.exclusive;
+        self.mic_exclusive = cfg.mic_exclusive;
         self.tank_gain_db = cfg.tank_gain;
         self.mic_gain_db = cfg.mic_gain;
         self.monitor_volume = cfg.monitor_volume;
@@ -3952,6 +3968,7 @@ impl Toma {
         let selected_tank = self.selected_tank_device.clone();
         let selected_voice = self.selected_voice_device.clone();
         let exclusive = self.tank_exclusive;
+        let mic_exclusive = self.mic_exclusive;
         let (tx, rx) = mpsc::channel::<Devices>();
         self.devices_rx = Some(rx);
         std::thread::Builder::new()
@@ -3966,6 +3983,7 @@ impl Toma {
                     &selected_voice,
                     &selected_camera,
                     exclusive,
+                    mic_exclusive,
                     manual_refresh,
                 );
                 let _ = tx.send(devices);
@@ -4097,8 +4115,18 @@ impl Toma {
                     t("parou de capturar, reconectando sem perder as outras faixas")
                 );
                 log_line(&message);
-                self.status = message.clone();
-                self.error_banner = Some(message);
+                // Invalidação repetida não vira banner a cada
+                // reconexão: um aviso por minuto por fonte, o
+                // resto fica no log e no diagnóstico.
+                let show = self.capture_notice_at[slot]
+                    .map(|at| at.elapsed() > Duration::from_secs(60))
+                    .unwrap_or(true);
+                if show {
+                    self.capture_notice_at[slot] = Some(std::time::Instant::now());
+                    self.capture_notice_pending[slot] = true;
+                    self.status = message.clone();
+                    self.error_banner = Some(message);
+                }
                 dirty = true;
             }
             if capture.reconnects() > self.capture_reconnects_seen[slot] {
@@ -4115,7 +4143,10 @@ impl Toma {
                     capture.bits_per_sample()
                 );
                 log_line(&message);
-                self.status = message;
+                if self.capture_notice_pending[slot] {
+                    self.capture_notice_pending[slot] = false;
+                    self.status = message;
+                }
                 dirty = true;
             }
         }
@@ -5235,7 +5266,16 @@ impl Toma {
                                             last_frame = Some(Arc::clone(&frame.pixels));
                                         } else if frame.seq != last_scaled_seq {
                                             last_scaled_seq = frame.seq;
-                                            let (_, _, scaled) = toma_core::downscale_bgra(
+                                            // Tamanho exato do tubo,
+                                            // sempre: trocar a
+                                            // qualidade do celular
+                                            // gravando muda o quadro
+                                            // que chega, e quadro de
+                                            // outro tamanho no
+                                            // rawvideo dessincroniza
+                                            // o ffmpeg e derruba a
+                                            // gravação.
+                                            let scaled = toma_core::fit_bgra_exact(
                                                 &frame.pixels,
                                                 frame.width,
                                                 frame.height,
@@ -7759,6 +7799,27 @@ impl Toma {
         }
         if self.voice_connected() {
             content = content
+                .when_some(
+                    self.mic_capture
+                        .as_ref()
+                        .and_then(|c| c.fallback_reason().map(|r| r.to_string())),
+                    |d, reason| d.child(div().py_2().text_color(rgb(0xfbbf24)).child(reason)),
+                )
+                .child(self.toggle_row(
+                    "set-mic-exclusive",
+                    t("Modo exclusivo do microfone"),
+                    self.mic_exclusive,
+                    cx,
+                    |a| {
+                        a.mic_exclusive = !a.mic_exclusive;
+                        a.mic_capture = None;
+                        a.scan_in_flight = false;
+                        a.spawn_scan(false, true, false);
+                    },
+                ))
+                .child(div().py_2().text_color(rgb(MUTED)).text_size(px(11.)).child(
+                    t("Desligado por padrão. Ligado, só o Toma usa o microfone: Discord, navegador e outros apps ficam sem microfone enquanto ele estiver aberto. Se o Windows recusar o exclusivo, a voz cai para o modo compartilhado e o motivo aparece aqui.").to_string(),
+                ))
                 .child(self.choice_row(
                     "set-mic-gain",
                     t("Ganho do microfone"),

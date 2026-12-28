@@ -123,6 +123,8 @@ pub const ENTRIES: &[(&str, &str, &str)] = &[
     ("Dispositivos detectados", "Detected devices", "Dispositivos detectados"),
     ("nenhum ainda", "none yet", "ninguno todavía"),
     ("Tank-G em modo exclusivo WASAPI", "Tank-G in WASAPI exclusive mode", "Tank-G en modo exclusivo WASAPI"),
+    ("Modo exclusivo do microfone", "Microphone exclusive mode", "Modo exclusivo del micrófono"),
+    ("Desligado por padrão. Ligado, só o Toma usa o microfone: Discord, navegador e outros apps ficam sem microfone enquanto ele estiver aberto. Se o Windows recusar o exclusivo, a voz cai para o modo compartilhado e o motivo aparece aqui.", "Off by default. When on, only Toma uses the microphone: Discord, the browser and other apps are left without a microphone while it is open. If Windows refuses exclusive mode, voice falls back to shared mode and the reason shows here.", "Desactivado por defecto. Activado, solo Toma usa el micrófono: Discord, el navegador y otras apps se quedan sin micrófono mientras esté abierto. Si Windows rechaza el modo exclusivo, la voz pasa al modo compartido y el motivo aparece aquí."),
     ("Taxa do Tank-G", "Tank-G sample rate", "Frecuencia del Tank-G"),
     ("Ganho do Tank-G", "Tank-G gain", "Ganancia del Tank-G"),
     ("Ganho do microfone", "Microphone gain", "Ganancia del micrófono"),

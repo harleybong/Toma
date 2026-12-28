@@ -54,6 +54,9 @@
     <string name="stopped_by_pc">Apagada por la computadora</string>
     <string name="stopped_by_pc_hint">La computadora apagó esta cámara y la notificación se fue. Puede intentar volver a encenderla; si Android lo pide, abre la app y reanuda aquí.</string>
     <string name="resume">Reanudar transmisión</string>
+    <string name="reconnect">Reconectar</string>
+    <string name="disconnected">Desconectado</string>
+    <string name="reconnect_hint">Se reconecta a %1$s con el emparejamiento guardado o de la última sesión, sin QR nuevo ni escribir el código.</string>
     <string name="bitrate">Tasa de bits</string>
     <string name="bitrate_adaptive">Adaptativa</string>
     <string name="bitrate_fixed">Fija</string>
@@ -97,4 +100,5 @@
     <string name="update_permission_title">Permitir instalar actualizaciones</string>
     <string name="update_permission_message">Android necesita tu permiso para que Toma Cámara instale sus propias actualizaciones descargadas de GitHub. Puedes apagarlo otra vez en los ajustes de Android cuando quieras.</string>
     <string name="open_settings">Abrir ajustes de Android</string>
+    <string name="fps_not_locked">Cámara a %1$d fps: esta lente no bloquea 30, poca luz puede bajarlo</string>
 </resources>

@@ -1788,9 +1788,24 @@ mod win {
         let mut attempt: u32 = 0;
         let mut outage_since: Option<Instant> = None;
         let mut outage_reason: Option<String> = None;
+        // Formato exclusivo que já funcionou: reabrir nele
+        // direto, sem sondar variantes que renegociam o
+        // aparelho e invalidam a sessão de novo.
+        let mut preferred: Option<(u16, u16, u16, bool)> = None;
+        // 0x88890026 repetido é pingue-pongue exclusivo e
+        // compartilhado: três em um minuto, fica no
+        // compartilhado estável por um minuto e só então
+        // tenta o exclusivo uma vez. A faixa não se perde,
+        // o escritor converte para o formato do arquivo.
+        let mut invalidated_at: Vec<Instant> = Vec::new();
+        let mut shared_until: Option<Instant> = None;
 
         while !shared.stop.load(Ordering::SeqCst) {
-            let opened = match open_capture(name_contains, exact, exclusive, sample_rate, bits) {
+            let exclusive_now = exclusive
+                && shared_until.map(|until| Instant::now() >= until).unwrap_or(true);
+            let opened = match open_capture(
+                name_contains, exact, exclusive_now, sample_rate, bits, preferred,
+            ) {
                 Ok(opened) => opened,
                 Err(message) => {
                     if !initialized {
@@ -1814,6 +1829,15 @@ mod win {
                 }
             };
 
+            if opened.exclusive_active {
+                preferred = Some((
+                    opened.format.channels,
+                    opened.format.container_bits,
+                    opened.format.valid_bits,
+                    opened.format.extensible.is_some(),
+                ));
+                shared_until = None;
+            }
             sync_shared_session(shared, &opened);
             if initialized {
                 if let Some(since) = outage_since.take() {
@@ -1872,7 +1896,11 @@ mod win {
                 initialized = true;
             }
             let event = opened.event;
-            let result = capture_loop(&opened, &mut state, shared, exclusive);
+            let retry_after = shared_until
+                .map(|until| until.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::from_secs(10))
+                .max(Duration::from_secs(10));
+            let result = capture_loop(&opened, &mut state, shared, exclusive, retry_after);
             shared.event.store(0, Ordering::SeqCst);
             unsafe {
                 let _ = CloseHandle(event);
@@ -1884,6 +1912,16 @@ mod win {
                     continue;
                 }
                 Err(message) => {
+                    if message.contains("0x88890026") || message.contains("0x88890004") {
+                        let now = Instant::now();
+                        invalidated_at.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+                        invalidated_at.push(now);
+                        if invalidated_at.len() >= 3 && exclusive {
+                            shared_until = Some(now + Duration::from_secs(60));
+                            invalidated_at.clear();
+                            log("recursos invalidados três vezes em um minuto: captura estável em compartilhado por um minuto, sem perder a faixa, depois tento o exclusivo uma vez");
+                        }
+                    }
                     outage_since = Some(Instant::now());
                     outage_reason = Some(message.clone());
                     mark_stop(shared, &message, log);
@@ -1965,6 +2003,7 @@ mod win {
         exclusive: bool,
         sample_rate: u32,
         bits: u16,
+        preferred: Option<(u16, u16, u16, bool)>,
     ) -> Result<OpenedCapture, String> {
         let endpoints = endpoints(eCapture)?;
         let detected: Vec<String> = endpoints
@@ -2023,7 +2062,17 @@ mod win {
         let mut exclusive_errors: Vec<String> = Vec::new();
 
         if exclusive {
-            for candidate in exclusive_candidates(sample_rate, bits, mix_format.channels) {
+            let mut candidates =
+                exclusive_candidates(sample_rate, bits, mix_format.channels);
+            if let Some((ch, container, valid, extensible)) = preferred {
+                candidates.sort_by_key(|c| {
+                    !(c.info.channels == ch
+                        && c.info.container_bits == container
+                        && c.info.valid_bits == valid
+                        && c.info.extensible.is_some() == extensible)
+                });
+            }
+            for candidate in candidates {
                 let probe = activate_client(&device)?;
                 let supported: HRESULT = unsafe {
                     probe.IsFormatSupported(
@@ -2128,6 +2177,7 @@ mod win {
         state: &mut RecordingState,
         shared: &Arc<Shared>,
         exclusive_wanted: bool,
+        retry_exclusive_after: Duration,
     ) -> Result<LoopExit, String> {
         let client = &opened.client;
         let event = opened.event;
@@ -2197,7 +2247,7 @@ mod win {
             if exclusive_wanted
                 && !opened.exclusive_active
                 && state.writer.is_none()
-                && session_started.elapsed() > Duration::from_secs(10)
+                && session_started.elapsed() > retry_exclusive_after
             {
                 loop_result = Ok(LoopExit::RetryExclusive);
                 break;

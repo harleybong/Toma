@@ -71,9 +71,11 @@ class MainActivity : ComponentActivity() {
     private var lastPairing: Protocol.Pairing? = null
     /** Identificação do PC na tela: o protocolo não traz nome, vale o endereço. */
     private var pairingLabel = ""
-    private var homeStreamingCard: View? = null
+    private var homeStreamingCard: LinearLayout? = null
     private var homeCardTitle: TextView? = null
     private var homeCardText: TextView? = null
+    private var homeCardButtons: View? = null
+    private var homeReconnectButton: Button? = null
     private var lastStreamUiKey = ""
 
     // ---- atualização automática ---------------------------------
@@ -287,6 +289,54 @@ class MainActivity : ComponentActivity() {
         startStreaming(saved.host, saved.port, saved.code)
     }
 
+    // ---- botão Reconectar ----------------------------------------
+    // Visível só sem transmissão boa: desconectado (IDLE, depois
+    // de parar, do limite de segundo plano ou de queda longa),
+    // conectando, reconectando e parado com o controle fechado.
+    // Transmitindo bem não aparece; recusado também não, porque
+    // o código velho já foi apagado e reconectar só recusaria de
+    // novo; desligado pelo PC com o controle aberto também não,
+    // porque quem religa é o PC pelo START, sem brigar com ele.
+    // Sem pareamento guardado nem da última sessão, não há para
+    // onde reconectar: fica o QR ou o manual, como sempre.
+
+    /** Última sessão desta abertura, ou o guardado com Manter pareamento. */
+    private fun reconnectPairing(): Protocol.Pairing? = lastPairing ?: savedPairing()
+
+    private fun canShowReconnect(): Boolean {
+        if (reconnectPairing() == null) return false
+        return when (StreamService.state) {
+            StreamService.State.IDLE,
+            StreamService.State.CONNECTING,
+            StreamService.State.RECONNECTING -> true
+            StreamService.State.STOPPED_BY_PC ->
+                !StreamService.controlConnectedActive
+            StreamService.State.STREAMING,
+            StreamService.State.REFUSED -> false
+        }
+    }
+
+    /**
+     * Reconecta com o pareamento conhecido, sem QR novo nem
+     * digitar o código de novo. Serviço parado: start novo.
+     * Serviço vivo reconectando ou parado por queda: o start com
+     * o mesmo pareamento reinicia a sessão, zera os relógios de
+     * carência e acorda o envio; se ele estava dormindo no
+     * backoff curto, a tentativa sai no fim desse sono. O
+     * código nunca vai para a tela nem para log.
+     */
+    private fun reconnectNow() {
+        if (!canShowReconnect()) return
+        val pairing = reconnectPairing() ?: return
+        withCameraPermission {
+            // A permissão pode ter demorado e a transmissão pode
+            // ter voltado sozinha: não reinicia o que já está bom.
+            if (canShowReconnect()) {
+                startStreaming(pairing.host, pairing.port, pairing.code)
+            }
+        }
+    }
+
     private fun keepPairingSection(): LinearLayout {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -352,12 +402,18 @@ class MainActivity : ComponentActivity() {
                 if (screen == Screen.STREAM || (hadSaved && screen == Screen.HOME)) {
                     showHome()
                 }
+                // Sem código válido não há Reconectar: o cartão
+                // some mesmo sem remontar a tela inicial.
+                updateHomeCard()
                 Toast.makeText(this, R.string.pairing_refused, Toast.LENGTH_LONG).show()
                 runPendingUpdate()
             }
             StreamService.State.IDLE -> {
                 if (screen == Screen.STREAM) showHome()
-                homeStreamingCard?.visibility = View.GONE
+                // Desconectado com pareamento conhecido: o cartão
+                // fica, agora com Reconectar, em vez de sumir e
+                // obrigar QR ou código digitado de novo.
+                updateHomeCard()
                 // Transmissão parou: atualização que esperava entra agora.
                 runPendingUpdate()
             }
@@ -387,15 +443,49 @@ class MainActivity : ComponentActivity() {
         "${StreamService.state}|${StreamService.controlConnectedActive}|" +
             "$lensKey|$vertical|$quality1080|$bitrateFixed|${effectiveFixedBitrateKbps()}"
 
+    /**
+     * Cartão da tela inicial por estado, atualizado no lugar
+     * para não apagar o que foi digitado no manual. Reconectar
+     * só sem transmissão boa; Voltar à prévia e Parar só com
+     * serviço vivo. Sem pareamento e sem serviço, o cartão some.
+     */
     private fun updateHomeCard() {
-        val stopped = StreamService.state == StreamService.State.STOPPED_BY_PC
-        homeStreamingCard?.visibility = View.VISIBLE
-        homeCardTitle?.text = "●  " + getString(
-            if (stopped) R.string.stopped_by_pc else R.string.streaming
-        )
-        homeCardText?.text = getString(
-            if (stopped) R.string.stopped_by_pc_hint else R.string.streaming_card
-        )
+        val card = homeStreamingCard ?: return
+        val state = StreamService.state
+        val active = state != StreamService.State.IDLE &&
+            state != StreamService.State.REFUSED
+        val showReconnect = canShowReconnect()
+        card.visibility = if (active || showReconnect) View.VISIBLE else View.GONE
+        if (card.visibility != View.VISIBLE) return
+        val pairing = reconnectPairing()
+        val host = pairing?.host ?: pairingLabel
+        val (title, titleColor) = when (state) {
+            StreamService.State.STREAMING ->
+                getString(R.string.streaming) to green
+            StreamService.State.CONNECTING ->
+                getString(R.string.connecting, host) to amber
+            StreamService.State.RECONNECTING ->
+                getString(R.string.reconnecting) to amber
+            StreamService.State.STOPPED_BY_PC ->
+                getString(R.string.stopped_by_pc) to textMuted
+            StreamService.State.IDLE, StreamService.State.REFUSED ->
+                getString(R.string.disconnected) to red
+        }
+        homeCardTitle?.text = "●  $title"
+        homeCardTitle?.setTextColor(titleColor)
+        card.background = rounded(surface, titleColor, 16)
+        homeCardText?.text = when {
+            state == StreamService.State.STREAMING ->
+                getString(R.string.streaming_card)
+            state == StreamService.State.STOPPED_BY_PC &&
+                StreamService.controlConnectedActive ->
+                getString(R.string.stopped_by_pc_hint)
+            showReconnect -> getString(R.string.reconnect_hint, host)
+            else -> getString(R.string.stopped_by_pc_hint)
+        }
+        homeCardButtons?.visibility = if (active) View.VISIBLE else View.GONE
+        homeReconnectButton?.visibility =
+            if (showReconnect) View.VISIBLE else View.GONE
     }
 
     private fun statusLabel(): String = when (StreamService.state) {
@@ -404,6 +494,8 @@ class MainActivity : ComponentActivity() {
             StreamService.fixedBitrateWarning ->
                 getString(R.string.bitrate_fixed_warning)
             StreamService.weakNetwork -> getString(R.string.weak_network)
+            StreamService.fpsNotLocked && StreamService.fps in 1..27 ->
+                getString(R.string.fps_not_locked, StreamService.fps)
             StreamService.fps == 0 && StreamService.lastError.isNotEmpty() ->
                 getString(R.string.streaming) + " (${StreamService.lastError})"
             else -> getString(R.string.streaming)
@@ -413,7 +505,7 @@ class MainActivity : ComponentActivity() {
                 if (StreamService.lastError.isNotEmpty()) " (${StreamService.lastError})" else ""
         StreamService.State.STOPPED_BY_PC -> getString(R.string.stopped_by_pc)
         StreamService.State.REFUSED -> getString(R.string.pairing_refused)
-        StreamService.State.IDLE -> ""
+        StreamService.State.IDLE -> getString(R.string.disconnected)
     }
 
     // ---- peças de interface -------------------------------------
@@ -527,7 +619,11 @@ class MainActivity : ComponentActivity() {
             orientation = LinearLayout.VERTICAL
             background = rounded(surface, green, 16)
             setPadding(dp(18), dp(16), dp(18), dp(16))
-            visibility = if (streaming) View.VISIBLE else View.GONE
+            visibility = if (streaming || canShowReconnect()) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
         }
         val cardTitle = label("●  " + getString(R.string.streaming), 17f, green, bold = true)
         homeCardTitle = cardTitle
@@ -550,10 +646,16 @@ class MainActivity : ComponentActivity() {
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
         card.addView(cardButtons)
+        homeCardButtons = cardButtons
+        val reconnectButton = primaryButton(getString(R.string.reconnect)) {
+            reconnectNow()
+        }
+        homeReconnectButton = reconnectButton
+        card.addView(reconnectButton, matchWrap(top = 12))
         homeStreamingCard = card
         content.addView(card, matchWrap())
-        if (streaming) updateHomeCard()
-        if (streaming) content.addView(spacer(20))
+        updateHomeCard()
+        if (card.visibility == View.VISIBLE) content.addView(spacer(20))
 
         content.addView(
             primaryButton(getString(R.string.scan_qr)) {
@@ -956,16 +1058,21 @@ class MainActivity : ComponentActivity() {
             }
             overlay.addView(hint, matchWrap())
             overlay.addView(spacer(12))
-            if (!StreamService.controlConnectedActive) {
-                // O Toma fechou a conexão com a câmera desligada:
-                // retomada manual, sem segurar a câmera até lá.
-                overlay.addView(
-                    primaryButton(getString(R.string.resume)) {
-                        StreamService.action(this, StreamService.ACTION_RESUME)
-                    }, matchWrap()
-                )
-                overlay.addView(spacer(12))
-            }
+        }
+        if (canShowReconnect()) {
+            // Desconectado, conectando, reconectando ou parado
+            // por queda com o controle fechado: reconectar com
+            // o pareamento conhecido, sem QR novo. Transmitindo
+            // bem, ou desligado pelo PC com o controle aberto,
+            // o botão não aparece. A troca de estado remonta
+            // esta tela pelo streamUiKey, então ele entra e sai
+            // junto com o estado.
+            if (!stopped) overlay.addView(spacer(12))
+            overlay.addView(
+                primaryButton(getString(R.string.reconnect)) { reconnectNow() },
+                matchWrap()
+            )
+            overlay.addView(spacer(12))
         }
         val panelCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL

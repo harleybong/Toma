@@ -293,8 +293,19 @@ fn serve(
             }
         };
         let current_code = code.lock().map(|c| c.clone()).unwrap_or_default();
-        let result =
-            handle_client(stream, &current_code, &slot, &status, &stop, &writer, &mut stats);
+        // Troca de qualidade no celular fecha a sessão e
+        // reconecta com tamanho novo: pânico no teardown ou
+        // no decodificador novo vira queda avisada e o
+        // receptor segue escutando, nunca derruba o Toma.
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle_client(stream, &current_code, &slot, &status, &stop, &writer, &mut stats)
+        })) {
+            Ok(result) => result,
+            Err(_) => Ok((
+                last_name.clone(),
+                "sessão da câmera direta falhou e foi reiniciada".to_string(),
+            )),
+        };
         // Sessão acabou: STOP e START não têm mais para onde ir.
         if let Ok(mut guard) = writer.lock() {
             *guard = None;
@@ -689,13 +700,13 @@ impl DecoderHandle {
                 // Sem remetente, a thread escritora drena a
                 // fila, fecha a entrada do ffmpeg e avisa.
                 drop(tx.take());
-                if writer_done.recv_timeout(Duration::from_secs(2)).is_err() {
+                if writer_done.recv_timeout(Duration::from_millis(700)).is_err() {
                     if let Ok(mut child) = child.lock() {
                         let _ = child.kill();
                     }
-                    let _ = writer_done.recv_timeout(Duration::from_secs(2));
+                    let _ = writer_done.recv_timeout(Duration::from_millis(700));
                 }
-                let deadline = Instant::now() + Duration::from_secs(2);
+                let deadline = Instant::now() + Duration::from_millis(700);
                 loop {
                     let exited = child
                         .lock()

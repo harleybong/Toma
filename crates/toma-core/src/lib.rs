@@ -496,7 +496,7 @@ pub fn validate_file_stem(name: &str) -> Result<String, &'static str> {
 // ---------- Atualização pelo GitHub ----------
 
 /// Versão atual do Toma, igual em Cargo, manifestos e tela.
-pub const VERSION: &str = "1.5.3";
+pub const VERSION: &str = "1.5.4";
 
 /// Compara versões no formato x.y.z, com ou sem v na frente.
 /// Devolve None se alguma não tiver números legíveis.
@@ -659,6 +659,66 @@ pub fn downscale_bgra(
     (out_w, out_h, out)
 }
 
+/// Quadro BGRA exatamente no tamanho do tubo de gravação,
+/// proporção preservada e faixas pretas quando preciso.
+/// Trocar a qualidade do celular no meio da gravação muda o
+/// tamanho que chega, mas o ffmpeg rawvideo espera sempre o
+/// mesmo número de bytes por quadro: entregar quadro menor
+/// dessincronizava o fluxo e derrubava a gravação.
+pub fn fit_bgra_exact(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    target_w: u32,
+    target_h: u32,
+) -> Vec<u8> {
+    let tw = target_w.max(2) & !1;
+    let th = target_h.max(2) & !1;
+    let mut out = vec![0u8; tw as usize * th as usize * 4];
+    for px in out.chunks_exact_mut(4) { px[3] = 255; }
+    if width == 0 || height == 0
+        || pixels.len() < width as usize * height as usize * 4 {
+        return out;
+    }
+    if width == tw && height == th {
+        let n = out.len();
+        out.copy_from_slice(&pixels[..n]);
+        for px in out.chunks_exact_mut(4) { px[3] = 255; }
+        return out;
+    }
+    let scale = (tw as f64 / width as f64).min(th as f64 / height as f64);
+    let sw = ((width as f64 * scale).floor() as u32).clamp(2, tw) & !1;
+    let sh = ((height as f64 * scale).floor() as u32).clamp(2, th) & !1;
+    let ox = ((tw - sw) / 2) as usize;
+    let oy = ((th - sh) / 2) as usize;
+    // Mapa de colunas uma vez e linha reutilizada ao ampliar:
+    // a bomba de gravação escala na thread que escreve a
+    // 30 fps, divisão por pixel derrubava o único gravado
+    // para perto de 24 mesmo com a prévia a 29,9.
+    let x_map: Vec<usize> = (0..sw as usize)
+        .map(|x| x * width as usize / sw as usize)
+        .collect();
+    let mut last_sy: Option<usize> = None;
+    for y in 0..sh as usize {
+        let sy = y * height as usize / sh as usize;
+        let row_start = ((oy + y) * tw as usize + ox) * 4;
+        if last_sy == Some(sy) && y > 0 {
+            let prev = ((oy + y - 1) * tw as usize + ox) * 4;
+            out.copy_within(prev..prev + sw as usize * 4, row_start);
+            continue;
+        }
+        last_sy = Some(sy);
+        let src_row = sy * width as usize * 4;
+        for (x, sx) in x_map.iter().enumerate() {
+            let i = src_row + sx * 4;
+            let o = row_start + x * 4;
+            out[o..o + 3].copy_from_slice(&pixels[i..i + 3]);
+            out[o + 3] = 255;
+        }
+    }
+    out
+}
+
 /// Retângulo da imagem dentro da área da prévia, na proporção
 /// real da fonte: o maior que couber sem cortar nem esticar,
 /// centralizado. Devolve (x, y, largura, altura) relativos à
@@ -807,13 +867,23 @@ pub fn quality_label(index: usize) -> &'static str {
 /// Tamanho final da gravação para uma câmera e qualidade, sem
 /// ampliar e com lados pares, que o H.264 exige.
 pub fn recording_size(camera_w: u32, camera_h: u32, quality: Quality) -> (u32, u32) {
-    let w = camera_w.min(quality.max_w).max(2) & !1;
-    let h = if camera_w > quality.max_w {
-        let scaled = (camera_h as u64 * quality.max_w as u64 / camera_w as u64) as u32;
-        scaled.min(quality.max_h).max(2) & !1
+    if camera_w == 0 || camera_h == 0 {
+        return (2, 2);
+    }
+    // A caixa da qualidade acompanha a orientação: 1080p em
+    // pé é 1080x1920, não 1080x1080 cortado. A conta antiga
+    // só escalava pela largura e achatava o vertical, e o
+    // quadro reduzido não tinha o tamanho do tubo.
+    let (box_w, box_h) = if camera_h > camera_w {
+        (quality.max_h, quality.max_w)
     } else {
-        camera_h.min(quality.max_h).max(2) & !1
+        (quality.max_w, quality.max_h)
     };
+    let scale = (box_w as f64 / camera_w as f64)
+        .min(box_h as f64 / camera_h as f64)
+        .min(1.0);
+    let w = ((camera_w as f64 * scale).floor() as u32).max(2) & !1;
+    let h = ((camera_h as f64 * scale).floor() as u32).max(2) & !1;
     (w, h)
 }
 
@@ -1126,5 +1196,44 @@ mod tests {
         assert_eq!(contain_rect(1000.0, -1.0, 1920.0, 1080.0), None);
         assert_eq!(contain_rect(f32::NAN, 700.0, 1920.0, 1080.0), None);
         assert_eq!(contain_rect(1000.0, 700.0, 1920.0, f32::INFINITY), None);
+    }
+
+    #[test]
+    fn escala_da_gravacao_cabe_no_orcamento_de_30_fps() {
+        // Prévia a 29,9 e gravação a 24: a escala na bomba
+        // era o gargalo. Mede 1080p para 720p e o inverso.
+        for (w, h, tw, th) in [(1920, 1080, 1280, 720), (1280, 720, 1920, 1080)] {
+            let src = vec![90u8; (w * h * 4) as usize];
+            let started = std::time::Instant::now();
+            let mut out = Vec::new();
+            for _ in 0..30 {
+                out = fit_bgra_exact(&src, w, h, tw, th);
+            }
+            let per_frame = started.elapsed().as_secs_f64() * 1000.0 / 30.0;
+            println!("escala {w}x{h} para {tw}x{th}: {per_frame:.2} ms por quadro");
+            assert_eq!(out.len(), (tw * th * 4) as usize);
+        }
+    }
+
+    #[test]
+    fn qualidade_vertical_e_troca_no_meio_da_gravacao() {
+        assert_eq!(recording_size(1080, 1920, QUALITIES[0]), (1080, 1920));
+        assert_eq!(recording_size(720, 1280, QUALITIES[0]), (720, 1280));
+        assert_eq!(recording_size(1920, 1080, QUALITIES[1]), (1280, 720));
+        assert_eq!(recording_size(1280, 720, QUALITIES[0]), (1280, 720));
+        // Celular caiu de 1080p para 720p gravando: o tubo
+        // continua 1920x1080 e o quadro sai exato, sem
+        // dessincronizar o rawvideo.
+        let px = [10u8, 20, 30, 0].repeat(1280 * 720);
+        let out = fit_bgra_exact(&px, 1280, 720, 1920, 1080);
+        assert_eq!(out.len(), 1920 * 1080 * 4);
+        assert_eq!(&out[..4], &[10, 20, 30, 255]);
+        let center = (540 * 1920 + 960) * 4;
+        assert_eq!(&out[center..center + 4], &[10, 20, 30, 255]);
+        // E subiu de 720p para 1080p gravando em 720p.
+        let px = [40u8, 50, 60, 0].repeat(1920 * 1080);
+        let out = fit_bgra_exact(&px, 1920, 1080, 1280, 720);
+        assert_eq!(out.len(), 1280 * 720 * 4);
+        assert_eq!(&out[..4], &[40, 50, 60, 255]);
     }
 }

@@ -492,6 +492,10 @@ class StreamService : Service() {
             }
             if (Build.VERSION.SDK_INT >= 30) {
                 setInteger(MediaFormat.KEY_LATENCY, 0)
+                // Ritmo de operação igual ao pedido: sem isto
+                // alguns encoders tratam 30 como teto e
+                // entregam o que a câmera der, 24 em pouca luz.
+                setInteger(MediaFormat.KEY_OPERATING_RATE, Protocol.FPS)
             }
         }
 
@@ -1774,15 +1778,18 @@ class StreamService : Service() {
 
     private fun publishState() {
         weakNetwork = !settings.bitrateFixed && rateLevel >= 3
+        fpsNotLocked = lens?.locks30Fps() == false
         frontLensActive = lens?.isFront == true
         torchActive = torchOn
         controlConnectedActive = controlConnected
         lensKeyActive = effectiveSettings.lensKey
         verticalActive = effectiveSettings.vertical
         hd1080Active = effectiveSettings.hd1080
+        val range = lens?.fpsRange()
         resolutionLabel = "${effectiveSettings.displayWidth}x" +
-            "${effectiveSettings.displayHeight} · ${Protocol.FPS} fps · " +
-            "${currentBitrateKbps()} kbps"
+            "${effectiveSettings.displayHeight} · ${Protocol.FPS} fps" +
+            (range?.let { " [${it.first}-${it.second}]" } ?: "") +
+            " · ${currentBitrateKbps()} kbps"
         listener?.invoke()
     }
 
@@ -1832,6 +1839,8 @@ class StreamService : Service() {
         @Volatile var sentFrames: Long = 0
         @Volatile var droppedFrames: Long = 0
         @Volatile var weakNetwork: Boolean = false
+        /** Lente sem faixa que trave 30: pode cair em pouca luz. */
+        @Volatile var fpsNotLocked: Boolean = false
         /** Fixo alto e a rede atrás: fps/descartes/fila dizem que não acompanha. */
         @Volatile var fixedBitrateWarning: Boolean = false
         @Volatile var lastError: String = ""
