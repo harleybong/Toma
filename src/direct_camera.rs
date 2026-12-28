@@ -1499,17 +1499,7 @@ fn handle_client(
                     }
                     Some(SendOutcome::Sent) => {}
                 }
-                publish_connected(
-                    status,
-                    &hello,
-                    &rate,
-                    stats,
-                    bytes_received,
-                    delivered_fps,
-                    delivered_mbps,
-                    &shared,
-                    false,
-                );
+                // Status publica na janela de 1 s, não a cada quadro.
             }
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
@@ -1541,7 +1531,19 @@ fn handle_client(
     // erro ou receptor desligado: STOP antes de fechar para
     // o celular liberar a câmera em vez de seguir capturando
     // e reconectando para o vazio.
-    if !idle {
+    // STOP só quando o PC encerra com socket vivo. Celular
+    // fechou para trocar qualidade ou leitura caiu: STOP no
+    // socket morto só segura o teardown e atrasa a reconexão
+    // com o tamanho novo além do prazo do hello.
+    let peer_gone = result
+        .as_ref()
+        .map(|(_, reason)| {
+            reason.starts_with("celular fechou")
+                || reason.starts_with("erro de leitura")
+                || reason.contains("fechou a conexão")
+        })
+        .unwrap_or(false);
+    if !idle && !peer_gone {
         send_line(shared_writer, "STOP\n");
     }
     if let Some(decoder) = decoder.take() {
