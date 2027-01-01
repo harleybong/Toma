@@ -351,7 +351,8 @@ class StreamService : Service() {
         hd1080 = intent.getBooleanExtra(EXTRA_HD1080, false),
         bitrateFixed = intent.getBooleanExtra(EXTRA_BITRATE_FIXED, false),
         bitrateKbps = intent.getIntExtra(EXTRA_BITRATE_KBPS, 6000)
-            .takeIf { it in Protocol.FIXED_BITRATE_OPTIONS_KBPS } ?: 6000
+            .takeIf { it in Protocol.FIXED_BITRATE_OPTIONS_KBPS } ?: 6000,
+        fps = intent.getIntExtra(EXTRA_FPS, Protocol.FPS).takeIf { it in Protocol.FPS_OPTIONS } ?: Protocol.FPS
     )
 
     /** Taxa vigente no encoder: fixa escolhida ou nível RATE do receptor. */
@@ -483,7 +484,7 @@ class StreamService : Service() {
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
             )
             setInteger(MediaFormat.KEY_BIT_RATE, currentBitrateKbps() * 1000)
-            setInteger(MediaFormat.KEY_FRAME_RATE, Protocol.FPS)
+            setInteger(MediaFormat.KEY_FRAME_RATE, effective.fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             setInteger(
                 MediaFormat.KEY_BITRATE_MODE,
@@ -498,7 +499,7 @@ class StreamService : Service() {
                 // Ritmo de operação igual ao pedido: sem isto
                 // alguns encoders tratam 30 como teto e
                 // entregam o que a câmera der, 24 em pouca luz.
-                setInteger(MediaFormat.KEY_OPERATING_RATE, Protocol.FPS)
+                setInteger(MediaFormat.KEY_OPERATING_RATE, effective.fps)
             }
         }
 
@@ -656,7 +657,7 @@ class StreamService : Service() {
                                 CaptureRequest.CONTROL_AF_MODE,
                                 CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
                             )
-                            currentLens.fpsRange()?.let {
+                            currentLens.fpsRange(effectiveSettings.fps)?.let {
                                 set(
                                     CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
                                     Range(it.first, it.second)
@@ -1256,7 +1257,7 @@ class StreamService : Service() {
         val hello = Protocol.helloLine(
             code, effectiveSettings.displayWidth, effectiveSettings.displayHeight,
             rotation, deviceName(), snapshotBitrateFixed, snapshotBitrateKbps,
-            activeCodec, codecFallback
+            activeCodec, codecFallback, settings.fps
         )
         output.write(hello.toByteArray(Charsets.UTF_8))
         output.flush()
@@ -1406,7 +1407,7 @@ class StreamService : Service() {
                 effectiveSettings.displayWidth,
                 effectiveSettings.displayHeight, rotation,
                 settings.bitrateFixed, currentBitrateKbps(),
-                activeCodec, codecFallback
+                activeCodec, codecFallback, settings.fps
             )
         )
         holdFrames = false
@@ -1481,7 +1482,7 @@ class StreamService : Service() {
         val dropped = droppedFrames - lastDroppedForWarning
         lastDroppedForWarning = droppedFrames
         val bad = dropped > 0 || auQueue.size >= 9 ||
-            sentInWindow < Protocol.FPS * 4 / 5
+            sentInWindow < settings.fps * 4 / 5
         if (bad) {
             warningBadWindows++
             warningGoodWindows = 0
@@ -1795,16 +1796,16 @@ class StreamService : Service() {
 
     private fun publishState() {
         weakNetwork = !settings.bitrateFixed && rateLevel >= 3
-        fpsNotLocked = lens?.locks30Fps() == false
+        fpsNotLocked = lens?.locksFps(settings.fps) == false
         frontLensActive = lens?.isFront == true
         torchActive = torchOn
         controlConnectedActive = controlConnected
         lensKeyActive = effectiveSettings.lensKey
         verticalActive = effectiveSettings.vertical
         hd1080Active = effectiveSettings.hd1080
-        val range = lens?.fpsRange()
+        val range = lens?.fpsRange(settings.fps)
         resolutionLabel = "${effectiveSettings.displayWidth}x" +
-            "${effectiveSettings.displayHeight} · ${Protocol.FPS} fps" +
+            "${effectiveSettings.displayHeight} · ${settings.fps} fps" +
             (range?.let { " [${it.first}-${it.second}]" } ?: "") +
             " · ${currentBitrateKbps()} kbps"
         listener?.invoke()
@@ -1824,6 +1825,7 @@ class StreamService : Service() {
         const val EXTRA_HD1080 = "hd1080"
         const val EXTRA_BITRATE_FIXED = "bitrateFixed"
         const val EXTRA_BITRATE_KBPS = "bitrateKbps"
+        const val EXTRA_FPS = "fps"
         private const val CHANNEL_ID = "toma-camera"
         private const val NOTIF_ID = 47821
         // Sem conexão por este tempo, sai de primeiro plano e
@@ -1876,6 +1878,7 @@ class StreamService : Service() {
                 .putExtra(EXTRA_HD1080, settings.hd1080)
                 .putExtra(EXTRA_BITRATE_FIXED, settings.bitrateFixed)
                 .putExtra(EXTRA_BITRATE_KBPS, settings.bitrateKbps)
+                .putExtra(EXTRA_FPS, settings.fps)
             ContextCompat.startForegroundService(context, intent)
         }
 
@@ -1887,6 +1890,7 @@ class StreamService : Service() {
                 .putExtra(EXTRA_HD1080, settings.hd1080)
                 .putExtra(EXTRA_BITRATE_FIXED, settings.bitrateFixed)
                 .putExtra(EXTRA_BITRATE_KBPS, settings.bitrateKbps)
+                .putExtra(EXTRA_FPS, settings.fps)
             context.startService(intent)
         }
 

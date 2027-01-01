@@ -306,7 +306,15 @@ fn serve(
         // no decodificador novo vira queda avisada e o
         // receptor segue escutando, nunca derruba o Toma.
         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            handle_client(stream, &current_code, &slot, &status, &stop, &writer, &mut stats)
+            handle_client(
+                stream,
+                &current_code,
+                &slot,
+                &status,
+                &stop,
+                &writer,
+                &mut stats,
+            )
         })) {
             Ok(result) => result,
             Err(_) => Ok((
@@ -362,12 +370,12 @@ enum RateCtl {
 }
 
 impl RateCtl {
-    fn new(codec: DirectCodec, bitrate_mode: BitrateMode) -> Self {
+    fn new(codec: DirectCodec, bitrate_mode: BitrateMode, fps_milli: u32) -> Self {
         match codec {
             DirectCodec::Mjpeg => RateCtl::Jpeg(AdaptiveRate::new()),
-            DirectCodec::H264 | DirectCodec::H265 => {
-                RateCtl::Video(VideoAdaptiveRate::with_mode(bitrate_mode))
-            }
+            DirectCodec::H264 | DirectCodec::H265 => RateCtl::Video(
+                VideoAdaptiveRate::with_mode_target(bitrate_mode, (fps_milli / 1000).clamp(1, 120)),
+            ),
         }
     }
     fn bitrate_mode(&self) -> BitrateMode {
@@ -626,11 +634,7 @@ impl PlayoutHandle {
     }
 }
 
-fn spawn_playout(
-    slot: Arc<FrameSlot>,
-    shared: Arc<DecodeShared>,
-    fps_milli: u32,
-) -> PlayoutHandle {
+fn spawn_playout(slot: Arc<FrameSlot>, shared: Arc<DecodeShared>, fps_milli: u32) -> PlayoutHandle {
     let (tx, rx) = sync_channel::<DecodedFrame>(8);
     let discard_on_close = Arc::new(AtomicBool::new(false));
     let thread_discard = Arc::clone(&discard_on_close);
@@ -841,7 +845,10 @@ impl DecoderHandle {
                 // Sem remetente, a thread escritora drena a
                 // fila, fecha a entrada do ffmpeg e avisa.
                 drop(tx.take());
-                if writer_done.recv_timeout(Duration::from_millis(700)).is_err() {
+                if writer_done
+                    .recv_timeout(Duration::from_millis(700))
+                    .is_err()
+                {
                     if let Ok(mut child) = child.lock() {
                         let _ = child.kill();
                     }
@@ -1356,14 +1363,22 @@ fn recover_decoder(
     } else {
         *playout = Some(new_playout);
     }
-    if !send_line(shared_writer, "KEYFRAME
-") {
+    if !send_line(
+        shared_writer,
+        "KEYFRAME
+",
+    ) {
         return Err("celular fechou ao receber KEYFRAME".to_string());
     }
     let level = rate.force_down();
     if let Some(level) = level {
-        if !send_line(shared_writer, &format!("RATE {level}
-")) {
+        if !send_line(
+            shared_writer,
+            &format!(
+                "RATE {level}
+"
+            ),
+        ) {
             return Err("celular fechou ao receber RATE".to_string());
         }
     }
@@ -1439,8 +1454,12 @@ fn handle_client(
     } else {
         None
     };
-    let mut rate = RateCtl::new(hello.codec, hello.bitrate_mode);
-    let version = if hello.codec == DirectCodec::Mjpeg { 1 } else { 2 };
+    let mut rate = RateCtl::new(hello.codec, hello.bitrate_mode, hello.fps_milli);
+    let version = if hello.codec == DirectCodec::Mjpeg {
+        1
+    } else {
+        2
+    };
     // No fixo a confirmação vai sem RATE: mandar nível de
     // adaptação atropelaria o bitrate escolhido no celular.
     let ok_line = if rate.bitrate_mode().is_fixed() {
@@ -1522,7 +1541,10 @@ fn handle_client(
         if last_ping_at.elapsed() >= Duration::from_secs(2) {
             last_ping_at = Instant::now();
             if !send_line(shared_writer, "PING\n") {
-                break Ok((hello.name.clone(), "celular fechou ao receber PING".to_string()));
+                break Ok((
+                    hello.name.clone(),
+                    "celular fechou ao receber PING".to_string(),
+                ));
             }
         }
         if !idle && window_start.elapsed() >= Duration::from_secs(1) {
@@ -1537,13 +1559,17 @@ fn handle_client(
             // rajada pós-bloqueio com descarte alto não é
             // janela boa e força a descida, regra do núcleo.
             let jitter_now = shared.jitter_dropped.load(Ordering::Relaxed);
-            let publication_dropped =
-                jitter_now.saturating_sub(window_jitter_start).min(u32::MAX as u64) as u32;
+            let publication_dropped = jitter_now
+                .saturating_sub(window_jitter_start)
+                .min(u32::MAX as u64) as u32;
             if let Some(level) =
                 rate.observe_window_with_drops(window_frames, window_ms, publication_dropped)
             {
                 if !send_line(shared_writer, &format!("RATE {level}\n")) {
-                    break Ok((hello.name.clone(), "celular fechou ao receber RATE".to_string()));
+                    break Ok((
+                        hello.name.clone(),
+                        "celular fechou ao receber RATE".to_string(),
+                    ));
                 }
             }
             let aus_arriving = window_aus > 0;
@@ -1560,8 +1586,7 @@ fn handle_client(
             // gravação ter parado em nenhum momento.
             if shared.recovering.load(Ordering::Relaxed)
                 && recovery.last_at.is_some()
-                && shared.decoded_frames.load(Ordering::Relaxed)
-                    > recovery.frames_at_last_restart
+                && shared.decoded_frames.load(Ordering::Relaxed) > recovery.frames_at_last_restart
             {
                 shared.recovering.store(false, Ordering::Relaxed);
                 crate::windows::log_janela(
@@ -1666,10 +1691,14 @@ fn handle_client(
                         continue;
                     }
                     let Some(frame) = decode_header(&header) else {
-                        break Ok((hello.name.clone(), format!(
-                            "cabeçalho inválido, fluxo dessincronizado (seq {}, tamanho {})",
-                            u64::from_be_bytes(header[0..8].try_into().unwrap()),
-                            u32::from_be_bytes(header[16..20].try_into().unwrap()))));
+                        break Ok((
+                            hello.name.clone(),
+                            format!(
+                                "cabeçalho inválido, fluxo dessincronizado (seq {}, tamanho {})",
+                                u64::from_be_bytes(header[0..8].try_into().unwrap()),
+                                u32::from_be_bytes(header[16..20].try_into().unwrap())
+                            ),
+                        ));
                     };
                     payload.resize(frame.len as usize, 0);
                     payload_filled = 0;
@@ -1718,7 +1747,11 @@ fn handle_client(
                             bitrate_mode,
                             codec,
                             codec_fallback,
+                            fps_milli,
                         }) => {
+                            if let Some(fps_milli) = fps_milli {
+                                hello.fps_milli = fps_milli;
+                            }
                             hello.width = width;
                             hello.height = height;
                             hello.rotation = rotation;
@@ -1739,9 +1772,7 @@ fn handle_client(
                             }
                             hello.codec_fallback = match codec_fallback {
                                 Some(fallback) => fallback,
-                                None if codec.is_some() && codec != Some(previous_codec) => {
-                                    false
-                                }
+                                None if codec.is_some() && codec != Some(previous_codec) => false,
                                 None if hello.codec != DirectCodec::H264 => false,
                                 None => hello.codec_fallback,
                             };
@@ -1794,13 +1825,12 @@ fn handle_client(
                             // sessão continuam. O modo de
                             // bitrate escolhido no celular fica,
                             // fixo continua fixo sem RATE.
-                            rate = RateCtl::new(hello.codec, hello.bitrate_mode);
+                            rate = RateCtl::new(hello.codec, hello.bitrate_mode, hello.fps_milli);
                             stats.reset_sequence();
                             recovery = Recovery::default();
                             shared.recovering.store(false, Ordering::Relaxed);
                             window_aus = 0;
-                            window_jitter_start =
-                                shared.jitter_dropped.load(Ordering::Relaxed);
+                            window_jitter_start = shared.jitter_dropped.load(Ordering::Relaxed);
                             idle = false;
                             active_since = Instant::now();
                             last_frame_at = None;
@@ -1881,9 +1911,7 @@ fn handle_client(
                     if stats.observe_nonframe(frame.seq) && !idle {
                         let outcome = decoder
                             .as_ref()
-                            .map(|d| {
-                                d.send_timeout(payload.clone(), None, DECODER_SEND_TIMEOUT)
-                            });
+                            .map(|d| d.send_timeout(payload.clone(), None, DECODER_SEND_TIMEOUT));
                         match outcome {
                             Some(SendOutcome::Sent) | Some(SendOutcome::ReplacedStale) => {
                                 recovery.config_sent = true;
@@ -2003,10 +2031,14 @@ fn handle_client(
                         .map(|t| t.elapsed() > Duration::from_secs(15))
                         .unwrap_or(true)
                 {
-                    break Ok((hello.name.clone(), format!(
-                        "sem quadro completo por 15 s ({} bytes recebidos, nível {})",
-                        bytes_received,
-                        rate.level())));
+                    break Ok((
+                        hello.name.clone(),
+                        format!(
+                            "sem quadro completo por 15 s ({} bytes recebidos, nível {})",
+                            bytes_received,
+                            rate.level()
+                        ),
+                    ));
                 }
                 continue;
             }
@@ -2166,7 +2198,6 @@ mod tests {
         assert!(receiver.frame_slot().latest().unwrap().seq > first_seq);
     }
 
-
     #[test]
     fn rajada_irregular_descarta_velho_no_jitter_e_publica() {
         // Chegada em rajada com carimbo espaçado a 30 fps:
@@ -2222,7 +2253,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(decoded_frames >= 4, "publicados: {decoded_frames}");
-        assert!(jitter_dropped >= 1, "descartados por jitter: {jitter_dropped}");
+        assert!(
+            jitter_dropped >= 1,
+            "descartados por jitter: {jitter_dropped}"
+        );
         assert!(receiver.frame_slot().latest().is_some());
         drop(stream);
     }
@@ -2286,7 +2320,10 @@ mod tests {
         assert_eq!(receiver.status(), DirectStatus::Waiting);
         assert!(receiver.frame_slot().latest().is_none());
         assert!(!receiver.stop_stream(), "sem sessão, STOP não tem destino");
-        assert!(!receiver.start_stream(), "sem sessão, START não tem destino");
+        assert!(
+            !receiver.start_stream(),
+            "sem sessão, START não tem destino"
+        );
     }
 
     /// Access units de verdade geradas pelo ffmpeg do
@@ -2428,7 +2465,10 @@ mod tests {
             }
             other => panic!("esperava conectado H.264, veio {other:?}"),
         }
-        let frame = receiver.frame_slot().latest().expect("quadro H.264 no slot");
+        let frame = receiver
+            .frame_slot()
+            .latest()
+            .expect("quadro H.264 no slot");
         assert_eq!((frame.width, frame.height), (320, 180));
         assert_eq!(frame.pixels.len(), 320 * 180 * 4);
         assert_eq!(frame.pixels[3], 255, "alfa forçado");
@@ -2493,7 +2533,10 @@ mod tests {
             }
             other => panic!("esperava conectado após START, veio {other:?}"),
         }
-        let frame = receiver.frame_slot().latest().expect("quadro girado no slot");
+        let frame = receiver
+            .frame_slot()
+            .latest()
+            .expect("quadro girado no slot");
         assert_eq!((frame.width, frame.height), (180, 320));
 
         // Fechar o receptor manda STOP para liberar a câmera
@@ -2501,7 +2544,6 @@ mod tests {
         drop(receiver);
         assert!(wait_line(&mut lines, "STOP"), "Drop mandou STOP");
     }
-
 
     #[test]
     fn ping_de_batimento_e_fechar_manda_stop_e_fecha_socket() {
@@ -2560,7 +2602,10 @@ mod tests {
             .unwrap();
         let mut reply = String::new();
         lines.read_line(&mut reply).unwrap();
-        assert_eq!(reply, "OK TOMA-CAM/2\n", "fixo não recebe RATE na confirmação");
+        assert_eq!(
+            reply, "OK TOMA-CAM/2\n",
+            "fixo não recebe RATE na confirmação"
+        );
         let mut seq = 0u64;
         for au in &aus {
             seq += 1;
@@ -2618,7 +2663,10 @@ mod tests {
         stream
             .set_read_timeout(Some(Duration::from_millis(1600)))
             .unwrap();
-        lines.get_ref().set_read_timeout(Some(Duration::from_millis(1600))).unwrap();
+        lines
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(1600)))
+            .unwrap();
         // PING de batimento e KEYFRAME de recuperação são
         // linhas legítimas em modo fixo; RATE é que nunca
         // pode sair.
@@ -2743,7 +2791,10 @@ mod tests {
             }
             other => panic!("esperava conectado H.265 após HELLO, veio {other:?}"),
         }
-        let frame = receiver.frame_slot().latest().expect("quadro H.265 no slot");
+        let frame = receiver
+            .frame_slot()
+            .latest()
+            .expect("quadro H.265 no slot");
         assert_eq!((frame.width, frame.height), (320, 180));
         assert_eq!(frame.pixels[3], 255, "alfa forçado");
         drop(receiver);
@@ -2820,15 +2871,13 @@ mod tests {
         // Linhas do receptor coletadas em thread separada:
         // PING, RATE e KEYFRAME chegam enquanto mandamos.
         let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
-        std::thread::spawn(move || {
-            loop {
-                let mut line = String::new();
-                match lines.read_line(&mut line) {
-                    Ok(0) | Err(_) => return,
-                    Ok(_) => {
-                        if line_tx.send(line.trim().to_string()).is_err() {
-                            return;
-                        }
+        std::thread::spawn(move || loop {
+            let mut line = String::new();
+            match lines.read_line(&mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    if line_tx.send(line.trim().to_string()).is_err() {
+                        return;
                     }
                 }
             }

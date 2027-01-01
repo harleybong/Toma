@@ -532,8 +532,7 @@ fn clarity_wav(
 /// do processamento é compensado no comprimento exato.
 fn pitch_wav(raw_path: &Path, semitones: f32, cents: i32) -> Result<PathBuf, String> {
     let (rate, stereo) = read_wav_stereo(raw_path)?;
-    let processed =
-        toma_core::PitchShifter::process_stereo_exact(&stereo, rate, semitones, cents);
+    let processed = toma_core::PitchShifter::process_stereo_exact(&stereo, rate, semitones, cents);
     let out = raw_path.with_file_name("tank-g-afinacao.wav");
     write_wav_stereo(&out, rate, &processed)?;
     Ok(out)
@@ -582,7 +581,13 @@ pub fn mux_mkv(
     }
     let audio_offset = if has_video { 1 } else { 0 };
     let roles: Vec<AudioRole> = audios.iter().map(|a| a.role).collect();
-    let plan = mix_plan(&roles, audio_offset, mix_cleanup, clarity.is_some(), pitch.is_some());
+    let plan = mix_plan(
+        &roles,
+        audio_offset,
+        mix_cleanup,
+        clarity.is_some(),
+        pitch.is_some(),
+    );
 
     // Cópia da voz com clareza só para a mistura. Falha aqui
     // não perde a gravação: mistura usa a voz crua e o log
@@ -637,9 +642,7 @@ pub fn mux_mkv(
             Err(message) => {
                 append_log(
                     log_path,
-                    &format!(
-                        "compensação de afinação falhou, mistura com Tank-G fiel: {message}"
-                    ),
+                    &format!("compensação de afinação falhou, mistura com Tank-G fiel: {message}"),
                 );
             }
         }
@@ -689,8 +692,13 @@ pub fn mux_mkv(
     // mistura sincronizada. Taxa e amostras não mudam.
     let mut graph = plan.filter.clone().unwrap_or_default();
     for i in 0..audios.len() {
-        if !graph.is_empty() { graph.push(';'); }
-        graph.push_str(&format!("[{}:a]aresample=async=1:first_pts=0[sep{i}]", i + audio_offset));
+        if !graph.is_empty() {
+            graph.push(';');
+        }
+        graph.push_str(&format!(
+            "[{}:a]aresample=async=1:first_pts=0[sep{i}]",
+            i + audio_offset
+        ));
     }
     if !graph.is_empty() {
         cmd.args(["-filter_complex", &graph]);
@@ -707,9 +715,7 @@ pub fn mux_mkv(
             &format!("title={}", crate::i18n::t("Mistura")),
         ]);
     } else if let Some(index) = plan.inputs.first() {
-        let source = if let Some((_, extra)) =
-            extra_inputs.iter().find(|(i, _)| i == index)
-        {
+        let source = if let Some((_, extra)) = extra_inputs.iter().find(|(i, _)| i == index) {
             *extra
         } else {
             index + audio_offset
@@ -867,7 +873,6 @@ mod tests {
         assert_eq!(plan.filter, None);
     }
 
-
     #[test]
     fn compensacao_so_na_copia_do_tank_g_da_mistura() {
         use AudioRole::*;
@@ -906,7 +911,11 @@ mod tests {
         );
         let (rate, out) = read_wav_stereo(&processed).unwrap();
         assert_eq!(rate, 44_100);
-        assert_eq!(out.len(), stereo.len(), "mesmo comprimento, atraso compensado");
+        assert_eq!(
+            out.len(),
+            stereo.len(),
+            "mesmo comprimento, atraso compensado"
+        );
         assert_ne!(out, stereo, "cópia da mistura deslocada de verdade");
         let _ = std::fs::remove_dir_all(&dir);
     }

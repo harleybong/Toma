@@ -11,13 +11,35 @@ android {
         applicationId = "app.toma.camera"
         minSdk = 26
         targetSdk = 34
-        versionCode = 10
-        versionName = "1.1.5"
+        versionCode = 11
+        versionName = "1.1.6"
     }
 
+    // Assinatura estável obrigatória no release: assembleDebug no CI
+    // gerava uma chave debug nova por runner e o Android recusava
+    // atualizar por assinatura diferente (app não instalado).
+    // Segredos vêm do ambiente, nunca do repositório.
+    val keystorePath = System.getenv("KEYSTORE_PATH")
+    val keystorePassword = System.getenv("KEYSTORE_PASSWORD")
+    val keyAliasValue = System.getenv("KEY_ALIAS")
+    val keyPasswordValue = System.getenv("KEY_PASSWORD")
+    val hasSigning = !keystorePath.isNullOrBlank() && file(keystorePath).exists() &&
+        !keystorePassword.isNullOrBlank() && !keyAliasValue.isNullOrBlank() &&
+        !keyPasswordValue.isNullOrBlank()
+    signingConfigs {
+        if (hasSigning) {
+            create("release") {
+                storeFile = file(keystorePath!!)
+                storePassword = keystorePassword
+                keyAlias = keyAliasValue
+                keyPassword = keyPasswordValue
+            }
+        }
+    }
     buildTypes {
         release {
             isMinifyEnabled = false
+            if (hasSigning) signingConfig = signingConfigs.getByName("release")
         }
     }
     buildFeatures {

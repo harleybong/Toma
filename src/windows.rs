@@ -39,8 +39,7 @@ pub fn preparar_gpui_windows() {
 /// Último reesconder da vigia, em milissegundos desde a
 /// abertura do processo, para o log não virar enxurrada se
 /// esconder falhar e a vigia tentar a cada 100 ms.
-static ULTIMO_REESCONDER_MS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static ULTIMO_REESCONDER_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ABERTURA: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 fn ms_desde_abertura() -> u64 {
@@ -110,10 +109,7 @@ mod imp {
         fn GetForegroundWindow() -> Hwnd;
         fn GetWindowTextW(hwnd: Hwnd, text: *mut u16, max: i32) -> i32;
         fn DwmSetWindowAttribute(hwnd: Hwnd, attr: u32, value: *const i32, size: u32) -> i32;
-        fn SetConsoleCtrlHandler(
-            handler: extern "system" fn(u32) -> i32,
-            add: i32,
-        ) -> i32;
+        fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
         fn ShellExecuteW(
             hwnd: Hwnd,
             op: *const u16,

@@ -142,7 +142,9 @@ impl DirectCodec {
 pub enum BitrateMode {
     #[default]
     Adaptive,
-    Fixed { kbps: u32 },
+    Fixed {
+        kbps: u32,
+    },
 }
 
 /// Faixa aceita do bitrate fixo, kbps. Larga de propósito:
@@ -600,13 +602,43 @@ mod tests {
 /// 2 janelas boas, a partida e a transição têm carência,
 /// e a janela é normalizada pela duração real medida.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RateLevel { pub width: u32, pub height: u32, pub fps: u32, pub quality: u32 }
+pub struct RateLevel {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub quality: u32,
+}
 pub const RATE_LEVELS: [RateLevel; 5] = [
-    RateLevel { width: 1280, height: 720, fps: 24, quality: 55 },
-    RateLevel { width: 1280, height: 720, fps: 15, quality: 50 },
-    RateLevel { width: 854, height: 480, fps: 15, quality: 55 },
-    RateLevel { width: 854, height: 480, fps: 12, quality: 45 },
-    RateLevel { width: 640, height: 360, fps: 10, quality: 45 },
+    RateLevel {
+        width: 1280,
+        height: 720,
+        fps: 24,
+        quality: 55,
+    },
+    RateLevel {
+        width: 1280,
+        height: 720,
+        fps: 15,
+        quality: 50,
+    },
+    RateLevel {
+        width: 854,
+        height: 480,
+        fps: 15,
+        quality: 55,
+    },
+    RateLevel {
+        width: 854,
+        height: 480,
+        fps: 12,
+        quality: 45,
+    },
+    RateLevel {
+        width: 640,
+        height: 360,
+        fps: 10,
+        quality: 45,
+    },
 ];
 pub const RATE_START_LEVEL: usize = 1;
 
@@ -679,12 +711,7 @@ impl WindowController {
     /// Devolve o nível novo quando muda, para mandar
     /// `RATE n`. `expected_fps` é o fps pedido no nível
     /// atual e `window_ms` a duração real da janela medida.
-    fn observe_window(
-        &mut self,
-        frames: u32,
-        window_ms: u32,
-        expected_fps: u32,
-    ) -> Option<usize> {
+    fn observe_window(&mut self, frames: u32, window_ms: u32, expected_fps: u32) -> Option<usize> {
         self.observe_window_with_drops(frames, window_ms, expected_fps, 0)
     }
 
@@ -847,6 +874,7 @@ pub const H264_TARGET_FPS: u32 = VIDEO_TARGET_FPS;
 pub struct VideoAdaptiveRate {
     inner: WindowController,
     mode: BitrateMode,
+    target_fps: u32,
     fixed_low_windows: u32,
     fixed_grace_windows: u32,
     fixed_warning: bool,
@@ -861,9 +889,13 @@ impl VideoAdaptiveRate {
         Self::with_mode(BitrateMode::Adaptive)
     }
     pub fn with_mode(mode: BitrateMode) -> Self {
+        Self::with_mode_target(mode, VIDEO_TARGET_FPS)
+    }
+    pub fn with_mode_target(mode: BitrateMode, target_fps: u32) -> Self {
         Self {
             inner: WindowController::new(VIDEO_RATE_START_LEVEL, VIDEO_RATE_KBPS.len() - 1),
             mode,
+            target_fps: target_fps.clamp(1, 120),
             fixed_low_windows: 0,
             fixed_grace_windows: 2,
             fixed_warning: false,
@@ -926,15 +958,14 @@ impl VideoAdaptiveRate {
         publication_dropped: u32,
     ) -> Option<usize> {
         if self.mode.is_fixed() {
-            let drop_heavy =
-                frames >= 10 && publication_dropped as u64 * 10 > frames as u64;
+            let drop_heavy = frames >= 10 && publication_dropped as u64 * 10 > frames as u64;
             self.observe_fixed_window(if drop_heavy { 0 } else { frames }, window_ms);
             return None;
         }
         self.inner.observe_window_with_drops(
             frames,
             window_ms,
-            VIDEO_TARGET_FPS,
+            self.target_fps,
             publication_dropped,
         )
     }
@@ -958,8 +989,8 @@ impl VideoAdaptiveRate {
         }
         // Entregue em milésimos dos 30 pedidos, igual ao
         // controlador adaptativo.
-        let ratio_milli = frames as u64 * 1_000_000 / window_ms as u64 * 1000
-            / (VIDEO_TARGET_FPS as u64 * 1000);
+        let ratio_milli =
+            frames as u64 * 1_000_000 / window_ms as u64 * 1000 / (self.target_fps as u64 * 1000);
         if ratio_milli < 700 {
             self.fixed_low_windows += 1;
             if self.fixed_low_windows >= 3 {
@@ -1020,6 +1051,7 @@ pub enum DirectControl {
         /// mantém o aviso se o codec não mudou e limpa se
         /// mudou para H.265 ou para H.264 sem o campo.
         codec_fallback: Option<bool>,
+        fps_milli: Option<u32>,
     },
     Bitrate(BitrateMode),
 }
@@ -1059,6 +1091,7 @@ pub fn parse_control(payload: &[u8]) -> Option<DirectControl> {
     let mut kbps_token: Option<&str> = None;
     let mut codec: Option<DirectCodec> = None;
     let mut codec_fallback: Option<bool> = None;
+    let mut fps_milli: Option<u32> = None;
     for token in parts {
         if let Some(value) = token.strip_prefix("bitrateMode=") {
             if mode_token.replace(value).is_some() {
@@ -1080,6 +1113,11 @@ pub fn parse_control(payload: &[u8]) -> Option<DirectControl> {
                 _ => DirectCodec::from_video_token(value)?,
             };
             if codec.replace(parsed).is_some() {
+                return None;
+            }
+        } else if let Some(value) = token.strip_prefix("fps=") {
+            let fps: u32 = value.parse().ok()?;
+            if !(1..=120).contains(&fps) || fps_milli.replace(fps * 1000).is_some() {
                 return None;
             }
         } else if token == "MJPEG" {
@@ -1116,6 +1154,7 @@ pub fn parse_control(payload: &[u8]) -> Option<DirectControl> {
         bitrate_mode,
         codec,
         codec_fallback,
+        fps_milli,
     })
 }
 
@@ -1142,7 +1181,11 @@ pub fn control_hello_payload_codec(
     } else {
         ""
     };
-    format!("HELLO {width} {height} {rotation} {}{fallback}", codec.token()).into_bytes()
+    format!(
+        "HELLO {width} {height} {rotation} {}{fallback}",
+        codec.token()
+    )
+    .into_bytes()
 }
 
 pub fn control_bitrate_payload(mode: BitrateMode) -> Vec<u8> {
@@ -1176,7 +1219,11 @@ fn nal_starts(payload: &[u8]) -> Vec<usize> {
     let mut i = 0;
     while i + 3 <= payload.len() {
         if payload[i] == 0 && payload[i + 1] == 0 && payload[i + 2] == 1 {
-            starts.push(if i > 0 && payload[i - 1] == 0 { i - 1 } else { i });
+            starts.push(if i > 0 && payload[i - 1] == 0 {
+                i - 1
+            } else {
+                i
+            });
             i += 3;
         } else {
             i += 1;
@@ -1354,8 +1401,8 @@ impl AnnexBAuSplitter {
             // configuração e prefixo SEI do próximo, ou slice
             // inicial. Sufixo SEI 40, fim de sequência 36,
             // fim de fluxo 37 e filler 38 ficam na atual.
-            let opens_next = matches!(nal_type, 32 | 33 | 34 | 35 | 39)
-                || (is_vcl && hevc_first_slice(nal));
+            let opens_next =
+                matches!(nal_type, 32 | 33 | 34 | 35 | 39) || (is_vcl && hevc_first_slice(nal));
             (
                 is_vcl,
                 !self.current.is_empty()
@@ -1438,7 +1485,6 @@ fn first_mb_in_slice(nal: &[u8]) -> Option<u32> {
     }
     Some(value - 1)
 }
-
 
 /// Buffer de jitter da publicação, depois do decodificador.
 ///
@@ -1535,9 +1581,7 @@ impl JitterPlayout {
         // relógio do celular trocado ou START: reancora sem
         // contar a fila velha como entregue.
         if let Some(last) = self.last_capture_us {
-            if capture_us < last - self.interval_us
-                || capture_us > last + 1_000_000
-            {
+            if capture_us < last - self.interval_us || capture_us > last + 1_000_000 {
                 self.dropped += self.queue.len() as u64;
                 self.queue.clear();
                 self.anchor_capture_us = None;
@@ -1667,7 +1711,10 @@ mod rate_tests {
     use super::*;
 
     fn feed(rate: &mut AdaptiveRate, frames: &[u32]) -> Vec<Option<usize>> {
-        frames.iter().map(|f| rate.observe_window(*f, 1000)).collect()
+        frames
+            .iter()
+            .map(|f| rate.observe_window(*f, 1000))
+            .collect()
     }
 
     #[test]
@@ -1696,7 +1743,7 @@ mod rate_tests {
     fn perda_provada_desce_e_assenta_sem_oscilar() {
         let mut rate = AdaptiveRate::new();
         feed(&mut rate, &[0, 0]); // carência
-        // 720p15 entregando 6 fps de verdade: desce após 2.
+                                  // 720p15 entregando 6 fps de verdade: desce após 2.
         assert_eq!(feed(&mut rate, &[6, 6]), vec![None, Some(2)]);
         assert!(!rate.weak(), "480p15 ainda não é rede fraca");
         // Transição tem carência, depois 480p15 entregando
@@ -1806,7 +1853,9 @@ mod rate_tests {
         }
         // Passada a trava, rede que melhorou sobe de novo.
         let mut subida = None;
-        for _ in 0..4 { subida = rate.observe_window(15, 1000).or(subida); }
+        for _ in 0..4 {
+            subida = rate.observe_window(15, 1000).or(subida);
+        }
         assert!(subida.is_some() && rate.level() < 2, "voltou a subir");
     }
 
@@ -1866,19 +1915,40 @@ mod v2_tests {
         };
         let bytes = encode_header(header);
         assert_eq!(bytes.len(), 24);
-        assert_eq!(&bytes[20..24], &3u32.to_be_bytes(), "flags big-endian no fim");
+        assert_eq!(
+            &bytes[20..24],
+            &3u32.to_be_bytes(),
+            "flags big-endian no fim"
+        );
         assert_eq!(decode_header(&bytes), Some(header));
         assert!(header.is_keyframe() && !header.is_config_only() && !header.is_control());
 
-        let config = DirectFrameHeader { flags: FLAG_CONFIG, ..header };
+        let config = DirectFrameHeader {
+            flags: FLAG_CONFIG,
+            ..header
+        };
         assert!(config.is_config_only());
-        let control = DirectFrameHeader { flags: FLAG_CONTROL, ..header };
+        let control = DirectFrameHeader {
+            flags: FLAG_CONTROL,
+            ..header
+        };
         assert!(control.is_control() && !control.is_config_only());
 
-        assert_eq!(parse_control(&control_idle_payload()), Some(DirectControl::Idle));
+        assert_eq!(
+            parse_control(&control_idle_payload()),
+            Some(DirectControl::Idle)
+        );
         assert_eq!(
             parse_control(&control_hello_payload(720, 1280, 270)),
-            Some(DirectControl::Hello { width: 720, height: 1280, rotation: 270, bitrate_mode: None, codec: None, codec_fallback: None })
+            Some(DirectControl::Hello {
+                width: 720,
+                height: 1280,
+                rotation: 270,
+                bitrate_mode: None,
+                codec: None,
+                codec_fallback: None,
+                fps_milli: None
+            })
         );
         assert_eq!(
             parse_control(b"HELLO 1280 720 0 bitrateMode=fixed bitrateKbps=6000"),
@@ -1889,6 +1959,7 @@ mod v2_tests {
                 bitrate_mode: Some(BitrateMode::Fixed { kbps: 6000 }),
                 codec: None,
                 codec_fallback: None,
+                fps_milli: None,
             })
         );
         assert!(parse_control(b"HELLO 720 1280 45").is_none());
@@ -2061,7 +2132,10 @@ mod v2_tests {
         // sem trocar sozinho para adaptativo.
         assert!(rate.fixed_warning());
         assert_eq!(rate.mode(), BitrateMode::Fixed { kbps: 12000 });
-        assert!(!rate.weak(), "taxa não foi reduzida, quem avisa é o aviso do fixo");
+        assert!(
+            !rate.weak(),
+            "taxa não foi reduzida, quem avisa é o aviso do fixo"
+        );
         // Zona morta, 24 de 30, não apaga o aviso; janela
         // boa de verdade apaga.
         assert_eq!(rate.observe_window(24, 1000), None);
@@ -2071,7 +2145,10 @@ mod v2_tests {
         // Baixa isolada não avisa: precisa sustentar.
         rate.observe_window(10, 1000);
         rate.observe_window(10, 1000);
-        assert!(!rate.fixed_warning(), "2 janelas baixas ainda não é sustentado");
+        assert!(
+            !rate.fixed_warning(),
+            "2 janelas baixas ainda não é sustentado"
+        );
         rate.observe_window(29, 1000);
         rate.observe_window(10, 1000);
         rate.observe_window(10, 1000);
@@ -2105,8 +2182,16 @@ mod v2_tests {
         assert_eq!((rate.level(), rate.bitrate_kbps()), (0, 8000));
         assert_eq!(rate.observe_window(10, 1000), None, "carência da troca");
         assert_eq!(rate.observe_window(10, 1000), None, "carência da troca");
-        assert_eq!(rate.observe_window(10, 1000), None, "primeira baixa provada");
-        assert_eq!(rate.observe_window(10, 1000), Some(1), "adaptativo voltou a adaptar");
+        assert_eq!(
+            rate.observe_window(10, 1000),
+            None,
+            "primeira baixa provada"
+        );
+        assert_eq!(
+            rate.observe_window(10, 1000),
+            Some(1),
+            "adaptativo voltou a adaptar"
+        );
         assert_eq!(rate.bitrate_kbps(), 5000);
     }
 
@@ -2234,7 +2319,11 @@ mod v2_tests {
                 "Galaxy S25+",
             );
             let hello = parse_hello(&line).unwrap();
-            assert_eq!((hello.codec, hello.codec_fallback), (codec, fallback), "{line}");
+            assert_eq!(
+                (hello.codec, hello.codec_fallback),
+                (codec, fallback),
+                "{line}"
+            );
             assert_eq!(hello.name, "Galaxy S25+");
         }
 
@@ -2254,7 +2343,10 @@ mod v2_tests {
         }
         // Companheiro atual, sem campo nenhum, segue entrando.
         let hello = parse_hello("TOMA-CAM/2 234567 1280 720 30000 H264 0 Galaxy S25+").unwrap();
-        assert_eq!((hello.codec, hello.codec_fallback), (DirectCodec::H264, false));
+        assert_eq!(
+            (hello.codec, hello.codec_fallback),
+            (DirectCodec::H264, false)
+        );
     }
 
     #[test]
@@ -2269,6 +2361,7 @@ mod v2_tests {
                 bitrate_mode: None,
                 codec: None,
                 codec_fallback: None,
+                fps_milli: None,
             })
         );
         // Token solto e campo codec=, os dois codecs.
@@ -2277,7 +2370,10 @@ mod v2_tests {
             (b"HELLO 1280 720 0 H264", DirectCodec::H264),
             (b"HELLO 720 1280 90 codec=H265", DirectCodec::H265),
             (b"HELLO 720 1280 90 codec=hevc", DirectCodec::H265),
-            (b"HELLO 720 1280 90 codec=H264 bitrateMode=fixed bitrateKbps=6000", DirectCodec::H264),
+            (
+                b"HELLO 720 1280 90 codec=H264 bitrateMode=fixed bitrateKbps=6000",
+                DirectCodec::H264,
+            ),
         ] {
             match parse_control(payload) {
                 Some(DirectControl::Hello { codec: got, .. }) => assert_eq!(got, Some(codec)),
@@ -2290,7 +2386,11 @@ mod v2_tests {
             b"HELLO 1280 720 0 codecFallback=hevc",
         ] {
             match parse_control(payload) {
-                Some(DirectControl::Hello { codec, codec_fallback, .. }) => {
+                Some(DirectControl::Hello {
+                    codec,
+                    codec_fallback,
+                    ..
+                }) => {
                     assert_eq!(codec, Some(DirectCodec::H264));
                     assert_eq!(codec_fallback, Some(true));
                 }
@@ -2299,7 +2399,13 @@ mod v2_tests {
         }
         // Ida e volta pela carga montada.
         assert_eq!(
-            parse_control(&control_hello_payload_codec(720, 1280, 90, DirectCodec::H265, false)),
+            parse_control(&control_hello_payload_codec(
+                720,
+                1280,
+                90,
+                DirectCodec::H265,
+                false
+            )),
             Some(DirectControl::Hello {
                 width: 720,
                 height: 1280,
@@ -2307,6 +2413,7 @@ mod v2_tests {
                 bitrate_mode: None,
                 codec: Some(DirectCodec::H265),
                 codec_fallback: None,
+                fps_milli: None,
             })
         );
         // Rejeições: codec desconhecido, repetido, fallback
@@ -2347,7 +2454,10 @@ mod v2_tests {
         au_idr.extend(&idr);
         assert_eq!(hevc_nal_types(&au_idr), vec![32, 33, 34, 39, 20]);
         assert_eq!(hevc_flags_for_au(&au_idr), FLAG_KEYFRAME | FLAG_CONFIG);
-        assert_eq!(flags_for_au(DirectCodec::H265, &au_idr), FLAG_KEYFRAME | FLAG_CONFIG);
+        assert_eq!(
+            flags_for_au(DirectCodec::H265, &au_idr),
+            FLAG_KEYFRAME | FLAG_CONFIG
+        );
         assert_eq!(hevc_flags_for_au(&cra), FLAG_KEYFRAME);
         assert_eq!(hevc_flags_for_au(&trail), 0);
         let mut config = vps.clone();
@@ -2474,9 +2584,15 @@ mod jitter_tests {
             published.len(),
             playout.dropped
         );
-        assert!(before_p95 > 15.0, "chegada tinha que ser irregular: {before_p95}");
+        assert!(
+            before_p95 > 15.0,
+            "chegada tinha que ser irregular: {before_p95}"
+        );
         assert!(after_p95 < 3.0, "p95 depois: {after_p95}");
-        assert!(after_std < before_std / 4.0, "desvio {after_std} contra {before_std}");
+        assert!(
+            after_std < before_std / 4.0,
+            "desvio {after_std} contra {before_std}"
+        );
         assert_eq!(published.len() as u64 + playout.dropped, frames);
         assert!(playout.dropped <= 3, "descartados: {}", playout.dropped);
     }
@@ -2582,7 +2698,11 @@ mod jitter_tests {
         // ritmo, sem buraco de congelamento.
         let last = published.last().expect("publicou até o fim");
         assert_eq!(last.0, 59);
-        assert!(last.1 - 59 * interval <= 200_000, "fim atrasado: {}", last.1);
+        assert!(
+            last.1 - 59 * interval <= 200_000,
+            "fim atrasado: {}",
+            last.1
+        );
     }
 
     #[test]
@@ -2608,10 +2728,7 @@ mod jitter_tests {
                 let arrival = next_push as i64 * interval;
                 playout.push(next_push, next_push as i64 * 36_000, arrival);
                 assert!(
-                    playout
-                        .next_due_us()
-                        .map(|due| due - arrival)
-                        .unwrap_or(0)
+                    playout.next_due_us().map(|due| due - arrival).unwrap_or(0)
                         <= JITTER_MAX_FUTURE_US,
                     "due fugiu para o futuro no quadro {next_push}"
                 );
@@ -2631,5 +2748,28 @@ mod jitter_tests {
         );
         assert_eq!(published + playout.dropped, frames);
         assert!(published >= 240, "publicados com deriva: {published}");
+    }
+}
+
+#[cfg(test)]
+mod fps24_tests {
+    use super::*;
+    #[test]
+    fn controlador_24_nao_julga_contra_30() {
+        let mut rate = VideoAdaptiveRate::with_mode_target(BitrateMode::Adaptive, 24);
+        assert_eq!(rate.observe_window(24, 1000), None);
+        assert_eq!(rate.observe_window(24, 1000), Some(0));
+        let mut fixed = VideoAdaptiveRate::with_mode_target(BitrateMode::Fixed { kbps: 6000 }, 24);
+        for _ in 0..6 {
+            assert_eq!(fixed.observe_window(24, 1000), None);
+        }
+        assert!(!fixed.fixed_warning());
+        assert!(matches!(
+            parse_control(b"HELLO 1920 1080 0 fps=24"),
+            Some(DirectControl::Hello {
+                fps_milli: Some(24000),
+                ..
+            })
+        ));
     }
 }

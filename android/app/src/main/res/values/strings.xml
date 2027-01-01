@@ -101,5 +101,9 @@
     <string name="update_permission_title">Allow installing updates</string>
     <string name="update_permission_message">Android needs your permission for Toma Camera to install its own updates downloaded from GitHub. You can turn this off again in Android settings whenever you want.</string>
     <string name="open_settings">Open Android settings</string>
-    <string name="fps_not_locked">Camera at %1$d fps: this lens does not lock 30, low light can lower it</string>
+    <string name="fps_not_locked">Camera at %1$d fps: this lens does not lock the rate, low light can lower it</string>
+    <string name="update_error_different_signature">the downloaded app has a different signature. Uninstall the current Toma Camera once, install this version manually, and future updates will work</string>
+    <string name="frame_rate">Frame rate</string>
+    <string name="fps_24">24 fps · cinema</string>
+    <string name="fps_30">30 fps</string>
 </resources>

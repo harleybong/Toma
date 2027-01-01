@@ -1823,9 +1823,16 @@ mod win {
 
         while !shared.stop.load(Ordering::SeqCst) {
             let exclusive_now = exclusive
-                && shared_until.map(|until| Instant::now() >= until).unwrap_or(true);
+                && shared_until
+                    .map(|until| Instant::now() >= until)
+                    .unwrap_or(true);
             let opened = match open_capture(
-                name_contains, exact, exclusive_now, sample_rate, bits, preferred,
+                name_contains,
+                exact,
+                exclusive_now,
+                sample_rate,
+                bits,
+                preferred,
             ) {
                 Ok(opened) => opened,
                 Err(message) => {
@@ -1860,6 +1867,17 @@ mod win {
                 shared_until = None;
             }
             sync_shared_session(shared, &opened);
+            if exclusive && !opened.exclusive_active && opened.fallback_reason.is_none() {
+                if let Some(until) = shared_until {
+                    let secs = until
+                        .saturating_duration_since(Instant::now())
+                        .as_secs()
+                        .max(1);
+                    if let Ok(mut reason) = shared.fallback_reason.lock() {
+                        *reason = Some(format!("compartilhado por estabilização após invalidações repetidas do Windows; tento o exclusivo de novo em {secs} s, ou assim que a gravação parar"));
+                    }
+                }
+            }
             if initialized {
                 if let Some(since) = outage_since.take() {
                     // Buraco da parada vira silêncio na faixa,
@@ -1919,8 +1937,8 @@ mod win {
             let event = opened.event;
             let retry_after = shared_until
                 .map(|until| until.saturating_duration_since(Instant::now()))
-                .unwrap_or(Duration::from_secs(10))
-                .max(Duration::from_secs(10));
+                .unwrap_or(Duration::from_secs(5))
+                .clamp(Duration::from_secs(2), Duration::from_secs(15));
             let result = capture_loop(&opened, &mut state, shared, exclusive, retry_after);
             shared.event.store(0, Ordering::SeqCst);
             unsafe {
@@ -1938,9 +1956,9 @@ mod win {
                         invalidated_at.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
                         invalidated_at.push(now);
                         if invalidated_at.len() >= 3 && exclusive {
-                            shared_until = Some(now + Duration::from_secs(60));
+                            shared_until = Some(now + Duration::from_secs(15));
                             invalidated_at.clear();
-                            log("recursos invalidados três vezes em um minuto: captura estável em compartilhado por um minuto, sem perder a faixa, depois tento o exclusivo uma vez");
+                            log("recursos invalidados três vezes em um minuto: captura estável em compartilhado por 15 segundos, sem perder a faixa, depois tento o exclusivo uma vez");
                         }
                     }
                     outage_since = Some(Instant::now());
@@ -2083,8 +2101,7 @@ mod win {
         let mut exclusive_errors: Vec<String> = Vec::new();
 
         if exclusive {
-            let mut candidates =
-                exclusive_candidates(sample_rate, bits, mix_format.channels);
+            let mut candidates = exclusive_candidates(sample_rate, bits, mix_format.channels);
             if let Some((ch, container, valid, extensible)) = preferred {
                 candidates.sort_by_key(|c| {
                     !(c.info.channels == ch
@@ -2263,7 +2280,7 @@ mod win {
             }
 
             // Compartilhado por exclusivo roubado, fora de
-            // gravação: a cada 10 segundos tenta voltar ao
+            // gravação: a cada 5 segundos tenta voltar ao
             // exclusivo. Gravando não troca de modo no meio,
             // a faixa continua convertida para o formato do
             // arquivo até parar.
@@ -2399,9 +2416,8 @@ mod win {
                         // escrita da faixa abaixo segue com os
                         // bytes originais, fiel.
                         let stereo = if slot == 0 {
-                            let semitones = f32::from_bits(
-                                shared.pitch_semitones_bits.load(Ordering::Relaxed),
-                            );
+                            let semitones =
+                                f32::from_bits(shared.pitch_semitones_bits.load(Ordering::Relaxed));
                             let cents = shared.pitch_cents.load(Ordering::Relaxed);
                             if toma_core::pitch_is_off(semitones, cents) {
                                 state.pitch = None;
@@ -2522,9 +2538,17 @@ mod win {
     /// o tom de forma perceptível e sem tocar na mistura
     /// além da mesma faixa corrigida.
     fn correct_drift(state: &mut RecordingState, shared: &Arc<Shared>, format: &FormatInfo) {
-        let (Some(started), Some(writer_format)) = (state.writer_started, state.writer_format.clone()) else { return };
-        if started.elapsed() < Duration::from_secs(5) { return; }
-        let Some(writer) = state.writer.as_ref() else { return };
+        let (Some(started), Some(writer_format)) =
+            (state.writer_started, state.writer_format.clone())
+        else {
+            return;
+        };
+        if started.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        let Some(writer) = state.writer.as_ref() else {
+            return;
+        };
         let written = writer.data_bytes / writer_format.block_align.max(1) as u64;
         let expected = (started.elapsed().as_secs_f64() * writer_format.sample_rate as f64) as u64;
         let diff = expected as i64 - written as i64;
@@ -2589,7 +2613,9 @@ mod win {
             state.drift_drop_frames -= drop as u64;
             bytes = &bytes[drop * format.block_align as usize..];
             frames -= drop as u32;
-            if frames == 0 { return; }
+            if frames == 0 {
+                return;
+            }
         }
         let result = if same_writer_format(format, &writer_format) {
             let scaled;

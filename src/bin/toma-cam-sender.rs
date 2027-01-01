@@ -87,17 +87,15 @@ fn main() {
                 }
             },
             "--codec-fallback=hevc" | "--fallback-hevc" => codec_fallback = true,
-            _ if arg.starts_with("--codec=") => {
-                match arg.strip_prefix("--codec=").unwrap() {
-                    "hevc" | "h265" | "H265" | "HEVC" => codec = DirectCodec::H265,
-                    "h264" | "H264" => codec = DirectCodec::H264,
-                    "jpeg" | "mjpeg" | "JPEG" | "MJPEG" => codec = DirectCodec::Mjpeg,
-                    other => {
-                        eprintln!("codec desconhecido: {other}");
-                        std::process::exit(2);
-                    }
+            _ if arg.starts_with("--codec=") => match arg.strip_prefix("--codec=").unwrap() {
+                "hevc" | "h265" | "H265" | "HEVC" => codec = DirectCodec::H265,
+                "h264" | "H264" => codec = DirectCodec::H264,
+                "jpeg" | "mjpeg" | "JPEG" | "MJPEG" => codec = DirectCodec::Mjpeg,
+                other => {
+                    eprintln!("codec desconhecido: {other}");
+                    std::process::exit(2);
                 }
-            }
+            },
             _ if arg.starts_with("--jitter-ms=") => {
                 jitter_ms = arg
                     .strip_prefix("--jitter-ms=")
@@ -180,7 +178,11 @@ fn main() {
         let mut reader = BufReader::new(stream.try_clone().expect("clonar a conexão"));
         let mut reply = String::new();
         reader.read_line(&mut reply).expect("ler a confirmação");
-        let expected = if jpeg { "OK TOMA-CAM/1" } else { "OK TOMA-CAM/2" };
+        let expected = if jpeg {
+            "OK TOMA-CAM/1"
+        } else {
+            "OK TOMA-CAM/2"
+        };
         if !reply.starts_with(expected) {
             eprintln!("pareamento recusado: {}", reply.trim());
             std::process::exit(1);
@@ -321,8 +323,8 @@ impl Sender {
         // quadros, como o celular: com --jitter-ms a escrita
         // atrasa mas o carimbo não, que é o que o buffer de
         // jitter do receptor usa para publicar espaçado.
-        let is_frame = flags & FLAG_CONTROL == 0
-            && !(flags & FLAG_CONFIG != 0 && flags & FLAG_KEYFRAME == 0);
+        let is_frame =
+            flags & FLAG_CONTROL == 0 && !(flags & FLAG_CONFIG != 0 && flags & FLAG_KEYFRAME == 0);
         if is_frame {
             self.capture_frames += 1;
             if self.capture_jump_ms > 0
@@ -407,13 +409,7 @@ impl Sender {
                 std::thread::sleep(Duration::from_millis(50));
             }
             self.send_frame(
-                &control_hello_payload_codec(
-                    display_w,
-                    display_h,
-                    rotation,
-                    codec,
-                    codec_fallback,
-                ),
+                &control_hello_payload_codec(display_w, display_h, rotation, codec, codec_fallback),
                 FLAG_CONTROL,
             );
             println!("controle HELLO mandado, voltando a mandar vídeo");
@@ -421,13 +417,7 @@ impl Sender {
         }
         if start_requested.swap(false, Ordering::SeqCst) {
             self.send_frame(
-                &control_hello_payload_codec(
-                    display_w,
-                    display_h,
-                    rotation,
-                    codec,
-                    codec_fallback,
-                ),
+                &control_hello_payload_codec(display_w, display_h, rotation, codec, codec_fallback),
                 FLAG_CONTROL,
             );
         }
@@ -679,7 +669,11 @@ fn test_frame(width: u32, height: u32, seq: u64, quality: u8) -> Vec<u8> {
             h = h.wrapping_mul(0xC2B2AE35);
             h ^= h >> 16;
             let n = (h % 48) as u8;
-            image::Rgb([40 + n, 60 + (x * 120 / width) as u8, 50 + (y * 100 / height) as u8])
+            image::Rgb([
+                40 + n,
+                60 + (x * 120 / width) as u8,
+                50 + (y * 100 / height) as u8,
+            ])
         };
     }
     let mut out = Vec::new();

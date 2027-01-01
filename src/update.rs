@@ -369,7 +369,10 @@ mod tests {
         let path = dir.join("Toma-1.5.2-instalador.exe");
         std::fs::write(&path, b"MZconteudo").unwrap();
         assert!(installer_confere(&path, 10));
-        assert!(!installer_confere(&path, 11), "tamanho diferente não reaproveita");
+        assert!(
+            !installer_confere(&path, 11),
+            "tamanho diferente não reaproveita"
+        );
         std::fs::write(&path, b"ZZconteudo").unwrap();
         assert!(!installer_confere(&path, 10), "sem MZ não é instalador");
         assert!(!installer_confere(&dir.join("nada.exe"), 0));

@@ -56,6 +56,7 @@ class MainActivity : ComponentActivity() {
     private var scanExecutor = Executors.newSingleThreadExecutor()
     private var pendingAfterPermission: (() -> Unit)? = null
     private var quality1080 = false
+    private var fps = Protocol.FPS
     private var vertical = false
     private var bitrateFixed = false
     /** Valor fixo guardado; 0 = nunca escolhido, vale o padrão da resolução. */
@@ -120,6 +121,7 @@ class MainActivity : ComponentActivity() {
         }
         val prefs = getSharedPreferences("toma-camera", MODE_PRIVATE)
         quality1080 = prefs.getBoolean("quality1080", false)
+        fps = prefs.getInt("fps", Protocol.FPS).takeIf { it in Protocol.FPS_OPTIONS } ?: Protocol.FPS
         vertical = prefs.getBoolean("vertical", false)
         bitrateFixed = prefs.getBoolean("bitrateFixed", false)
         bitrateKbps = prefs.getInt("bitrateKbps", 0)
@@ -447,7 +449,7 @@ class MainActivity : ComponentActivity() {
 
     private fun streamUiKey(): String =
         "${StreamService.state}|${StreamService.controlConnectedActive}|" +
-            "$lensKey|$vertical|$quality1080|$bitrateFixed|${effectiveFixedBitrateKbps()}"
+            "$lensKey|$vertical|$quality1080|$fps|$bitrateFixed|${effectiveFixedBitrateKbps()}"
 
     /**
      * Cartão da tela inicial por estado, atualizado no lugar
@@ -510,7 +512,7 @@ class MainActivity : ComponentActivity() {
             StreamService.fixedBitrateWarning ->
                 getString(R.string.bitrate_fixed_warning)
             StreamService.weakNetwork -> getString(R.string.weak_network)
-            StreamService.fpsNotLocked && StreamService.fps in 1..27 ->
+            StreamService.fpsNotLocked && StreamService.fps in 1 until fps ->
                 getString(R.string.fps_not_locked, StreamService.fps)
             StreamService.fps == 0 && StreamService.lastError.isNotEmpty() ->
                 getString(R.string.streaming) + " (${StreamService.lastError})"
@@ -750,6 +752,7 @@ class MainActivity : ComponentActivity() {
     private fun saveChoices() {
         getSharedPreferences("toma-camera", MODE_PRIVATE).edit()
             .putBoolean("quality1080", quality1080)
+            .putInt("fps", fps)
             .putBoolean("vertical", vertical)
             .putBoolean("bitrateFixed", bitrateFixed)
             .putInt("bitrateKbps", bitrateKbps)
@@ -766,7 +769,7 @@ class MainActivity : ComponentActivity() {
         else Protocol.defaultFixedBitrateKbps(quality1080)
 
     private fun currentSettings(): CaptureSettings = CaptureSettings(
-        lensKey, vertical, quality1080, bitrateFixed, effectiveFixedBitrateKbps()
+        lensKey, vertical, quality1080, bitrateFixed, effectiveFixedBitrateKbps(), fps
     )
 
     /** Nome da lente pelo que o aparelho expõe: tipo e focal em mm. */
@@ -869,6 +872,18 @@ class MainActivity : ComponentActivity() {
             quality1080 = true; applyChoice(rebuild)
         })
         box.addView(qualityRow)
+        box.addView(spacer(16))
+        box.addView(label(getString(R.string.frame_rate), 14f, textMuted, bold = true))
+        box.addView(spacer(8))
+        val fpsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        fpsRow.addView(chip(getString(R.string.fps_24), fps == 24) {
+            fps = 24; applyChoice(rebuild)
+        })
+        fpsRow.addView(View(this), LinearLayout.LayoutParams(dp(10), 1))
+        fpsRow.addView(chip(getString(R.string.fps_30), fps == 30) {
+            fps = 30; applyChoice(rebuild)
+        })
+        box.addView(fpsRow)
         box.addView(spacer(16))
         box.addView(label(getString(R.string.bitrate), 14f, textMuted, bold = true))
         box.addView(spacer(8))
@@ -1427,6 +1442,8 @@ class MainActivity : ComponentActivity() {
                             when (problem) {
                                 UpdateChecker.ApkProblem.WRONG_PACKAGE ->
                                     R.string.update_error_wrong_package
+                                UpdateChecker.ApkProblem.DIFFERENT_SIGNATURE ->
+                                    R.string.update_error_different_signature
                                 UpdateChecker.ApkProblem.NOT_NEWER ->
                                     R.string.update_error_not_newer
                             }

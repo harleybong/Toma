@@ -101,5 +101,9 @@
     <string name="update_permission_title">Permitir instalar actualizaciones</string>
     <string name="update_permission_message">Android necesita tu permiso para que Toma Cámara instale sus propias actualizaciones descargadas de GitHub. Puedes apagarlo otra vez en los ajustes de Android cuando quieras.</string>
     <string name="open_settings">Abrir ajustes de Android</string>
-    <string name="fps_not_locked">Cámara a %1$d fps: esta lente no bloquea 30, poca luz puede bajarlo</string>
+    <string name="fps_not_locked">Cámara a %1$d fps: esta lente no bloquea la tasa, poca luz puede bajarlo</string>
+    <string name="update_error_different_signature">la app descargada tiene una firma diferente. Desinstala Toma Cámara una vez, instala esta versión manualmente y las próximas actualizaciones funcionarán</string>
+    <string name="frame_rate">Cuadros por segundo</string>
+    <string name="fps_24">24 fps · cine</string>
+    <string name="fps_30">30 fps</string>
 </resources>

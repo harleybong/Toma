@@ -496,7 +496,7 @@ pub fn validate_file_stem(name: &str) -> Result<String, &'static str> {
 // ---------- Atualização pelo GitHub ----------
 
 /// Versão atual do Toma, igual em Cargo, manifestos e tela.
-pub const VERSION: &str = "1.5.6";
+pub const VERSION: &str = "1.5.7";
 
 /// Compara versões no formato x.y.z, com ou sem v na frente.
 /// Devolve None se alguma não tiver números legíveis.
@@ -675,15 +675,18 @@ pub fn fit_bgra_exact(
     let tw = target_w.max(2) & !1;
     let th = target_h.max(2) & !1;
     let mut out = vec![0u8; tw as usize * th as usize * 4];
-    for px in out.chunks_exact_mut(4) { px[3] = 255; }
-    if width == 0 || height == 0
-        || pixels.len() < width as usize * height as usize * 4 {
+    for px in out.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    if width == 0 || height == 0 || pixels.len() < width as usize * height as usize * 4 {
         return out;
     }
     if width == tw && height == th {
         let n = out.len();
         out.copy_from_slice(&pixels[..n]);
-        for px in out.chunks_exact_mut(4) { px[3] = 255; }
+        for px in out.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
         return out;
     }
     let scale = (tw as f64 / width as f64).min(th as f64 / height as f64);
@@ -852,6 +855,16 @@ pub const QUALITIES: &[Quality] = &[
         max_h: 2160,
         fps: 30,
     },
+    Quality {
+        max_w: 1920,
+        max_h: 1080,
+        fps: 24,
+    },
+    Quality {
+        max_w: 1280,
+        max_h: 720,
+        fps: 24,
+    },
 ];
 
 pub fn quality_label(index: usize) -> &'static str {
@@ -860,6 +873,8 @@ pub fn quality_label(index: usize) -> &'static str {
         2 => "1080p60",
         3 => "720p60",
         4 => "Original da câmera, 30 fps",
+        5 => "1080p24",
+        6 => "720p24",
         _ => "1080p30",
     }
 }
@@ -1235,5 +1250,37 @@ mod tests {
         let out = fit_bgra_exact(&px, 1920, 1080, 1280, 720);
         assert_eq!(out.len(), 1280 * 720 * 4);
         assert_eq!(&out[..4], &[40, 50, 60, 255]);
+    }
+}
+
+#[cfg(test)]
+mod fps24_quality_tests {
+    use super::*;
+    #[test]
+    fn qualidades_24_preservam_indices_antigos() {
+        assert_eq!(quality_label(0), "1080p30");
+        assert_eq!(quality_label(5), "1080p24");
+        assert_eq!(quality_label(6), "720p24");
+        assert_eq!((QUALITIES[5].max_w, QUALITIES[5].fps), (1920, 24));
+        assert_eq!((QUALITIES[6].max_w, QUALITIES[6].fps), (1280, 24));
+    }
+}
+
+/// AUDCLNT_E_DEVICE_INVALIDATED: saída trocou, desconectou ou
+/// o Windows renegociou o dispositivo. Retorno reabre sozinho.
+pub fn monitor_error_is_device_invalidated(message: &str) -> bool {
+    message.contains("0x88890004") || message.contains("-2004287484")
+}
+#[cfg(test)]
+mod monitor_recovery_tests {
+    use super::*;
+    #[test]
+    fn retorno_invalidado_e_recuperavel() {
+        assert!(monitor_error_is_device_invalidated(
+            "GetCurrentPadding retorno: 0x88890004"
+        ));
+        assert!(!monitor_error_is_device_invalidated(
+            "formato não suportado"
+        ));
     }
 }

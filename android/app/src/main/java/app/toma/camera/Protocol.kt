@@ -30,6 +30,7 @@ object Protocol {
     const val PORT = 47821
     const val HEADER_BYTES = 24
     const val FPS = 30
+    val FPS_OPTIONS = intArrayOf(24, 30)
 
     const val FLAG_KEYFRAME = 1
     const val FLAG_CONFIG = 2
@@ -96,12 +97,13 @@ object Protocol {
         code: String, displayWidth: Int, displayHeight: Int,
         rotation: Int, name: String,
         bitrateFixed: Boolean, bitrateKbps: Int,
-        codec: String = "H264", codecFallback: Boolean = false
+        codec: String = "H264", codecFallback: Boolean = false,
+        fps: Int = FPS
     ): String {
         val clean = name.replace(Regex("[\\r\\n]+"), " ").trim().take(64)
             .ifEmpty { "Celular" }
         val fallback = if (codecFallback) " codecFallback=hevc" else ""
-        return "TOMA-CAM/2 $code $displayWidth $displayHeight ${FPS * 1000} " +
+        return "TOMA-CAM/2 $code $displayWidth $displayHeight ${fps * 1000} " +
             "$codec $rotation ${bitrateFields(bitrateFixed, bitrateKbps)}$fallback $clean\n"
     }
 
@@ -109,9 +111,10 @@ object Protocol {
     fun helloControl(
         displayWidth: Int, displayHeight: Int, rotation: Int,
         bitrateFixed: Boolean, bitrateKbps: Int,
-        codec: String = "H264", codecFallback: Boolean = false
+        codec: String = "H264", codecFallback: Boolean = false,
+        fps: Int = FPS
     ): String =
-        "HELLO $displayWidth $displayHeight $rotation " +
+        "HELLO $displayWidth $displayHeight $rotation fps=$fps " +
             bitrateFields(bitrateFixed, bitrateKbps) +
             " codec=$codec" +
             if (codecFallback) " codecFallback=hevc" else ""
@@ -153,7 +156,8 @@ data class CaptureSettings(
     val vertical: Boolean,
     val hd1080: Boolean,
     val bitrateFixed: Boolean = false,
-    val bitrateKbps: Int = 6000
+    val bitrateKbps: Int = 6000,
+    val fps: Int = Protocol.FPS
 ) {
     /** Tamanho que entra no encoder, sempre paisagem. */
     val encodedWidth: Int get() = if (hd1080) 1920 else 1280
@@ -222,14 +226,14 @@ data class LensOption(
      * pedindo 30. [30,30] trava o ritmo; sem ela, o piso mais
      * alto é o mais perto de travar.
      */
-    fun fpsRange(): Pair<Int, Int>? =
-        fpsRanges.filter { it.first <= Protocol.FPS && it.second >= Protocol.FPS }
+    fun fpsRange(targetFps: Int = Protocol.FPS): Pair<Int, Int>? =
+        fpsRanges.filter { it.first <= targetFps && it.second >= targetFps }
             .maxWithOrNull(compareBy({ it.first }, { -it.second }))
             ?: fpsRanges.maxByOrNull { it.second }
 
     /** Aparelho trava 30 de verdade, faixa [30,30] ou piso 30. */
-    fun locks30Fps(): Boolean =
-        fpsRanges.any { it.first >= Protocol.FPS && it.second >= Protocol.FPS }
+    fun locksFps(targetFps: Int = Protocol.FPS): Boolean =
+        fpsRanges.any { it.first >= targetFps && it.second >= targetFps }
 }
 
 /**

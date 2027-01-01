@@ -56,8 +56,8 @@ pub fn clamp_pitch_cents(value: i32) -> i32 {
 /// Fator de frequência do deslocamento: +1 semitom é
 /// ouvir um semitom acima do tocado.
 pub fn pitch_ratio(semitones: f32, cents: i32) -> f64 {
-    let total_cents = clamp_pitch_semitones(semitones) as f64 * 100.0
-        + clamp_pitch_cents(cents) as f64;
+    let total_cents =
+        clamp_pitch_semitones(semitones) as f64 * 100.0 + clamp_pitch_cents(cents) as f64;
     2f64.powf(total_cents / 1200.0)
 }
 
@@ -204,11 +204,7 @@ impl PitchShifter {
                     let index = offset as usize * 2;
                     let left = self.ola.get(index).copied().unwrap_or(0.0);
                     let right = self.ola.get(index + 1).copied().unwrap_or(0.0);
-                    let sum = self
-                        .ola_window
-                        .get(offset as usize)
-                        .copied()
-                        .unwrap_or(0.0);
+                    let sum = self.ola_window.get(offset as usize).copied().unwrap_or(0.0);
                     *slot = if sum > 0.001 {
                         (left + right) * 0.5 / sum
                     } else {
@@ -358,8 +354,7 @@ mod tests {
         let frames = (seconds * rate as f32) as usize;
         let mut out = Vec::with_capacity(frames * 2);
         for i in 0..frames {
-            let value =
-                (std::f32::consts::TAU * freq * i as f32 / rate as f32).sin() * 0.5;
+            let value = (std::f32::consts::TAU * freq * i as f32 / rate as f32).sin() * 0.5;
             out.push(value);
             out.push(value);
         }

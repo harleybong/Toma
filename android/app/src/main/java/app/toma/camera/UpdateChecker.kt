@@ -1,6 +1,7 @@
 package app.toma.camera
 
 import android.content.Context
+import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -267,7 +268,7 @@ object UpdateChecker {
             header[2] == 3.toByte() && header[3] == 4.toByte()
     }
 
-    enum class ApkProblem { WRONG_PACKAGE, NOT_NEWER }
+    enum class ApkProblem { WRONG_PACKAGE, NOT_NEWER, DIFFERENT_SIGNATURE }
 
     /**
      * Confere o APK baixado antes de pedir instalação: mesmo
@@ -307,7 +308,31 @@ object UpdateChecker {
         } else {
             @Suppress("DEPRECATION") installed.versionCode.toLong()
         }
-        return if (archiveCode > installedCode) null else ApkProblem.NOT_NEWER
+        if (archiveCode <= installedCode) return ApkProblem.NOT_NEWER
+        // Assinatura conferida aqui para erro claro, em vez do
+        // genérico app não instalado do sistema.
+        val flags = android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+        val archiveSigned = if (Build.VERSION.SDK_INT >= 33) {
+            manager.getPackageArchiveInfo(
+                apk.absolutePath,
+                android.content.pm.PackageManager.PackageInfoFlags.of(flags.toLong())
+            )
+        } else {
+            @Suppress("DEPRECATION") manager.getPackageArchiveInfo(apk.absolutePath, flags)
+        }
+        val installedSigned = if (Build.VERSION.SDK_INT >= 33) {
+            manager.getPackageInfo(
+                context.packageName,
+                android.content.pm.PackageManager.PackageInfoFlags.of(flags.toLong())
+            )
+        } else {
+            @Suppress("DEPRECATION") manager.getPackageInfo(context.packageName, flags)
+        }
+        fun certs(info: android.content.pm.PackageInfo?): Set<String> =
+            info?.signingInfo?.apkContentsSigners
+                ?.map { it.toCharsString() }?.toSet() ?: emptySet()
+        val a = certs(archiveSigned); val b = certs(installedSigned)
+        return if (a.isNotEmpty() && a == b) null else ApkProblem.DIFFERENT_SIGNATURE
     }
 
     /** Android 8+: instalar de fora da loja é permissão por app. */
@@ -327,6 +352,7 @@ object UpdateChecker {
         )
         return Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
+            clipData = ClipData.newRawUri("Toma-Camera", uri)
             addFlags(
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or
                     Intent.FLAG_ACTIVITY_NEW_TASK

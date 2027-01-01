@@ -22,8 +22,8 @@ mod video_win;
 mod windows;
 
 use gpui::{
-    canvas, div, point, prelude::*, px, rgb, size, AnyElement, App, Application, Bounds, Context,
-    ClipboardItem, CursorStyle, Div, Entity, FocusHandle, FontWeight, RenderImage,
+    canvas, div, point, prelude::*, px, rgb, size, AnyElement, App, Application, Bounds,
+    ClipboardItem, Context, CursorStyle, Div, Entity, FocusHandle, FontWeight, RenderImage,
     TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use i18n::t;
@@ -214,86 +214,81 @@ fn spawn_preview_thread(shared: Arc<PreviewShared>) {
 }
 
 fn preview_loop(shared: Arc<PreviewShared>) {
-            let mut last_seq: u64 = 0;
-            let mut delivered_at: Option<(u64, std::time::Instant)> = None;
-            let mut shown: u64 = 0;
-            let mut shown_at = std::time::Instant::now();
-            let mut blank_since: Option<std::time::Instant> = None;
-            loop {
-                let slot = shared.source.lock().ok().and_then(|s| s.clone());
-                let Some(slot) = slot else {
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
-                };
-                let Some(frame) = slot.wait_next(last_seq, Duration::from_millis(200)) else {
-                    // Câmera parou de entregar: a taxa cai para
-                    // zero no diagnóstico, sem número velho.
-                    if let Some((_, at)) = delivered_at {
-                        if at.elapsed() > Duration::from_secs(2) {
-                            shared.camera_fps_milli.store(0, Ordering::Relaxed);
-                            shared.preview_fps_milli.store(0, Ordering::Relaxed);
-                        }
-                    }
-                    continue;
-                };
-                last_seq = frame.seq;
-                let now = std::time::Instant::now();
-                match delivered_at {
-                    None => delivered_at = Some((frame.seq, now)),
-                    Some((seq0, at0)) => {
-                        let dt = now.duration_since(at0).as_secs_f64();
-                        if dt >= 0.5 {
-                            let fps = (frame.seq - seq0) as f64 / dt;
-                            shared
-                                .camera_fps_milli
-                                .store((fps * 1000.0) as u32, Ordering::Relaxed);
-                            delivered_at = Some((frame.seq, now));
-                        }
-                    }
-                }
-                shared.frame_w.store(frame.width, Ordering::Relaxed);
-                shared.frame_h.store(frame.height, Ordering::Relaxed);
-                shared.has_frame.store(true, Ordering::Relaxed);
-                if !shared.active.load(Ordering::Relaxed) {
-                    continue;
-                }
-                // Aviso de quadro mudo, sustentado por cerca de
-                // 5 segundos. Baixa luz com ruído não é mudo.
-                if toma_core::frame_is_blank(&frame.pixels) {
-                    let since = *blank_since.get_or_insert(now);
-                    shared.dark.store(
-                        now.duration_since(since) > Duration::from_secs(5),
-                        Ordering::Relaxed,
-                    );
-                } else {
-                    blank_since = None;
-                    shared.dark.store(false, Ordering::Relaxed);
-                }
-                let (w, h, pixels) = toma_core::downscale_bgra_preview(
-                    &frame.pixels,
-                    frame.width,
-                    frame.height,
-                    960,
-                    540,
-                );
-                if let Some(buffer) = image::ImageBuffer::from_raw(w, h, pixels) {
-                    if let Ok(mut slot_img) = shared.image.lock() {
-                        *slot_img = Some(Arc::new(RenderImage::new(smallvec::smallvec![
-                            image::Frame::new(buffer)
-                        ])));
-                    }
-                    shared.version.fetch_add(1, Ordering::Relaxed);
-                    shown += 1;
-                    let dt = now.duration_since(shown_at).as_secs_f64();
-                    if dt >= 0.5 {
-                        shared
-                            .preview_fps_milli
-                            .store(((shown as f64 / dt) * 1000.0) as u32, Ordering::Relaxed);
-                        shown = 0;
-                        shown_at = now;
-                    }
+    let mut last_seq: u64 = 0;
+    let mut delivered_at: Option<(u64, std::time::Instant)> = None;
+    let mut shown: u64 = 0;
+    let mut shown_at = std::time::Instant::now();
+    let mut blank_since: Option<std::time::Instant> = None;
+    loop {
+        let slot = shared.source.lock().ok().and_then(|s| s.clone());
+        let Some(slot) = slot else {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        let Some(frame) = slot.wait_next(last_seq, Duration::from_millis(200)) else {
+            // Câmera parou de entregar: a taxa cai para
+            // zero no diagnóstico, sem número velho.
+            if let Some((_, at)) = delivered_at {
+                if at.elapsed() > Duration::from_secs(2) {
+                    shared.camera_fps_milli.store(0, Ordering::Relaxed);
+                    shared.preview_fps_milli.store(0, Ordering::Relaxed);
                 }
             }
+            continue;
+        };
+        last_seq = frame.seq;
+        let now = std::time::Instant::now();
+        match delivered_at {
+            None => delivered_at = Some((frame.seq, now)),
+            Some((seq0, at0)) => {
+                let dt = now.duration_since(at0).as_secs_f64();
+                if dt >= 0.5 {
+                    let fps = (frame.seq - seq0) as f64 / dt;
+                    shared
+                        .camera_fps_milli
+                        .store((fps * 1000.0) as u32, Ordering::Relaxed);
+                    delivered_at = Some((frame.seq, now));
+                }
+            }
+        }
+        shared.frame_w.store(frame.width, Ordering::Relaxed);
+        shared.frame_h.store(frame.height, Ordering::Relaxed);
+        shared.has_frame.store(true, Ordering::Relaxed);
+        if !shared.active.load(Ordering::Relaxed) {
+            continue;
+        }
+        // Aviso de quadro mudo, sustentado por cerca de
+        // 5 segundos. Baixa luz com ruído não é mudo.
+        if toma_core::frame_is_blank(&frame.pixels) {
+            let since = *blank_since.get_or_insert(now);
+            shared.dark.store(
+                now.duration_since(since) > Duration::from_secs(5),
+                Ordering::Relaxed,
+            );
+        } else {
+            blank_since = None;
+            shared.dark.store(false, Ordering::Relaxed);
+        }
+        let (w, h, pixels) =
+            toma_core::downscale_bgra_preview(&frame.pixels, frame.width, frame.height, 960, 540);
+        if let Some(buffer) = image::ImageBuffer::from_raw(w, h, pixels) {
+            if let Ok(mut slot_img) = shared.image.lock() {
+                *slot_img = Some(Arc::new(RenderImage::new(smallvec::smallvec![
+                    image::Frame::new(buffer)
+                ])));
+            }
+            shared.version.fetch_add(1, Ordering::Relaxed);
+            shown += 1;
+            let dt = now.duration_since(shown_at).as_secs_f64();
+            if dt >= 0.5 {
+                shared
+                    .preview_fps_milli
+                    .store(((shown as f64 / dt) * 1000.0) as u32, Ordering::Relaxed);
+                shown = 0;
+                shown_at = now;
+            }
+        }
+    }
 }
 
 /// Prévia desenhada na entidade principal, estrutura provada
@@ -843,6 +838,8 @@ struct Toma {
     /// que solta quando a saída volta.
     monitor_blocked: bool,
     monitor_blocked_disconnect: bool,
+    monitor_retry_at: Option<Instant>,
+    monitor_retry_attempts: u32,
     selected_output_device: Option<String>,
     render_devices: Vec<audio_win::AudioDevice>,
     monitor_error: Option<String>,
@@ -1002,9 +999,9 @@ fn scan_devices(
     // conectado a cada varredura. Inconclusiva tenta, porque
     // ele pode estar lá e a lista é que falhou.
     let broadcast_present = match &audio_devices {
-        Some(list) => list.iter().any(|d| {
-            d.active && classify_capture_device(&d.name) == CaptureRole::BroadcastVoice
-        }),
+        Some(list) => list
+            .iter()
+            .any(|d| d.active && classify_capture_device(&d.name) == CaptureRole::BroadcastVoice),
         None => true,
     };
     let broadcast = if need_broadcast && broadcast_present {
@@ -1211,11 +1208,7 @@ fn valid_pairing_code(code: &str) -> bool {
 /// Nome do aparelho guardado sem quebra de linha, que
 /// quebraria o formato da config, e com teto de tamanho.
 fn clean_pairing_name(name: &str) -> Option<String> {
-    let cleaned: String = name
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(64)
-        .collect();
+    let cleaned: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
     let cleaned = cleaned.trim().to_string();
     if cleaned.is_empty() {
         None
@@ -1238,7 +1231,7 @@ fn parse_config(text: &str) -> Config {
                 "lang" => cfg.lang = value.parse().unwrap_or(0).min(2),
                 "encoder" => cfg.encoder = value.parse().unwrap_or(0).min(7),
                 "encoder_manual" => cfg.encoder_manual = flag,
-                "quality" => cfg.quality = value.parse().unwrap_or(0).min(4),
+                "quality" => cfg.quality = value.parse().unwrap_or(0).min(6),
                 "folder" if !value.is_empty() => cfg.folder = value.to_string(),
                 "naming" => cfg.naming = value.parse().unwrap_or(0).min(1),
                 "shortcut" => cfg.shortcut = value.parse().unwrap_or(0).min(2),
@@ -1270,8 +1263,7 @@ fn parse_config(text: &str) -> Config {
                         toma_core::clamp_pitch_semitones(value.parse().unwrap_or(0.0))
                 }
                 "tank_pitch_cents" => {
-                    cfg.tank_pitch_cents =
-                        toma_core::clamp_pitch_cents(value.parse().unwrap_or(0))
+                    cfg.tank_pitch_cents = toma_core::clamp_pitch_cents(value.parse().unwrap_or(0))
                 }
                 "auto_update" => cfg.auto_update = flag,
                 "library_clarity_two_pass" => cfg.library_clarity_two_pass = flag,
@@ -1527,35 +1519,57 @@ fn show_in_folder(path: &PathBuf) {
 /// Toma está gravando nessa pasta agora.
 fn recover_interrupted(folder: &str) {
     let dir = PathBuf::from(folder);
-    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with('.') || !name.ends_with("-temp") { continue; }
+        if !name.starts_with('.') || !name.ends_with("-temp") {
+            continue;
+        }
         let temp = entry.path();
         let video = temp.join("video.mkv");
         let mut audios = Vec::new();
         for (file, title, role) in [
             ("tank-g.wav", "Tank-G", record::AudioRole::Tank),
-            ("voz-broadcast.wav", "NVIDIA Broadcast", record::AudioRole::VoiceBroadcast),
+            (
+                "voz-broadcast.wav",
+                "NVIDIA Broadcast",
+                record::AudioRole::VoiceBroadcast,
+            ),
             ("am8-cru.wav", "Microfone", record::AudioRole::VoiceRaw),
         ] {
             let path = temp.join(file);
             if path.exists() {
-                audios.push(record::MuxAudio { path, title: title.to_string(), role });
+                audios.push(record::MuxAudio {
+                    path,
+                    title: title.to_string(),
+                    role,
+                });
             }
         }
-        if !video.exists() && audios.is_empty() { continue; }
+        if !video.exists() && audios.is_empty() {
+            continue;
+        }
         let stamp = name.trim_start_matches('.').trim_end_matches("-temp");
         let out = dir.join(format!("recuperado-{stamp}.mkv"));
-        if out.exists() { continue; }
-        log_line(&format!("recuperando gravação interrompida de {}", temp.display()));
+        if out.exists() {
+            continue;
+        }
+        log_line(&format!(
+            "recuperando gravação interrompida de {}",
+            temp.display()
+        ));
         match record::mux_mkv(&video, &audios, &out, Some(&log_path()), false, None, None) {
             Ok(()) => {
                 log_line(&format!("gravação recuperada em {}", out.display()));
                 let done = dir.join(format!(".{stamp}-recuperado"));
                 let _ = std::fs::rename(&temp, &done);
             }
-            Err(e) => log_line(&format!("recuperação de {} falhou, temporário mantido: {e}", temp.display())),
+            Err(e) => log_line(&format!(
+                "recuperação de {} falhou, temporário mantido: {e}",
+                temp.display()
+            )),
         }
     }
 }
@@ -1565,10 +1579,12 @@ impl Toma {
         let cfg = load_config();
         {
             let folder = cfg.folder.clone();
-            std::thread::Builder::new().name("toma-recuperacao".to_string())
+            std::thread::Builder::new()
+                .name("toma-recuperacao".to_string())
                 .spawn(move || {
                     let _ = std::panic::catch_unwind(|| recover_interrupted(&folder));
-                }).ok();
+                })
+                .ok();
         }
         i18n::set_lang(match cfg.lang {
             1 => i18n::Lang::En,
@@ -1676,13 +1692,10 @@ impl Toma {
                     dirty |= app.guard_poll("poll_captures", |a| a.poll_captures());
                     dirty |= app.guard_poll("poll_devices", |a| a.poll_devices());
                     dirty |= app.guard_poll("poll_folder_pick", |a| a.poll_folder_pick());
-                    dirty |= app.guard_poll("poll_library_clarity", |a| {
-                        a.poll_library_clarity()
-                    });
+                    dirty |= app.guard_poll("poll_library_clarity", |a| a.poll_library_clarity());
                     dirty |= app.guard_poll("poll_split_tracks", |a| a.poll_split_tracks());
-                    dirty |= app.guard_poll("poll_split_folder_pick", |a| {
-                        a.poll_split_folder_pick()
-                    });
+                    dirty |=
+                        app.guard_poll("poll_split_folder_pick", |a| a.poll_split_folder_pick());
                     windows::vigia_visibilidade();
                     if windows::pediu_para_frente() {
                         windows::mostrar_janela();
@@ -1859,6 +1872,8 @@ impl Toma {
             monitor_opening_since: None,
             monitor_output_device: None,
             monitor_blocked: false,
+            monitor_retry_at: None,
+            monitor_retry_attempts: 0,
             monitor_blocked_disconnect: false,
             selected_output_device: cfg.output_device.clone(),
             render_devices: Vec::new(),
@@ -2338,9 +2353,14 @@ impl Toma {
             // Fonte escolhida é o celular direto. Se ele foi
             // desligado pelo PC e o companheiro segue aberto,
             // START chama de volta sem reparear nem QR.
-            let stopped = matches!(self.direct_status(), Some(direct_camera::DirectStatus::Stopped { .. }));
+            let stopped = matches!(
+                self.direct_status(),
+                Some(direct_camera::DirectStatus::Stopped { .. })
+            );
             if stopped {
-                if let Some(receiver) = &self.direct_receiver { receiver.start_stream(); }
+                if let Some(receiver) = &self.direct_receiver {
+                    receiver.start_stream();
+                }
                 self.direct_seen = "starting".to_string();
                 self.status = t("Chamando o celular de volta").to_string();
             } else {
@@ -2358,7 +2378,9 @@ impl Toma {
             // receptor fica ocioso para o START chamar de
             // volta sem reparear; fechar o Toma também manda
             // STOP no Drop do receptor.
-            if let Some(receiver) = &self.direct_receiver { receiver.stop_stream(); }
+            if let Some(receiver) = &self.direct_receiver {
+                receiver.stop_stream();
+            }
             self.direct_pairing_open = false;
             self.direct_seen = "stopped".to_string();
             self.status = t("Câmera desligada. Gravar continua possível só com áudio.").to_string();
@@ -2525,7 +2547,9 @@ impl Toma {
                     self.start_direct_receiver_with_code(&code, true);
                 }
             }
-            self.status = t("Pareamento guardado: o celular reconecta sem código novo ao abrir o Toma.").to_string();
+            self.status =
+                t("Pareamento guardado: o celular reconecta sem código novo ao abrir o Toma.")
+                    .to_string();
             log_line("manter pareamento ligado, código guardado sem ir para o log");
         } else {
             self.direct_saved_code = None;
@@ -2572,9 +2596,8 @@ impl Toma {
         self.direct_seen = "waiting".to_string();
         self.clear_camera_preview();
         self.persist();
-        self.status =
-            t("Aparelho esquecido e código novo gerado. Pareie de novo para reconectar.")
-                .to_string();
+        self.status = t("Aparelho esquecido e código novo gerado. Pareie de novo para reconectar.")
+            .to_string();
         log_line("aparelho esquecido, sessão derrubada e código girado");
     }
 
@@ -2583,7 +2606,9 @@ impl Toma {
             self.status = t("Pare a gravação para ligar ou desligar a câmera.").to_string();
             return;
         }
-        if let Some(receiver) = &self.direct_receiver { receiver.stop_stream(); }
+        if let Some(receiver) = &self.direct_receiver {
+            receiver.stop_stream();
+        }
         self.direct_pairing_open = false;
         self.direct_auto_accept = false;
         self.direct_seen = "stopped".to_string();
@@ -2696,7 +2721,7 @@ impl Toma {
                 // trocar sozinho para adaptativo.
                 if *fixed_bitrate_warning && !self.direct_fixed_warning_seen {
                     self.direct_fixed_warning_seen = true;
-                    let message = t("O bitrate fixo pode não caber na rede: o fps entregue está bem abaixo de 30. O Toma não troca sozinho para adaptativo.").to_string();
+                    let message = t("O bitrate fixo pode não caber na rede: o fps entregue está bem abaixo do pedido. O Toma não troca sozinho para adaptativo.").to_string();
                     log_line(&message);
                     self.status = message.clone();
                     self.error_banner = Some(message);
@@ -2725,7 +2750,10 @@ impl Toma {
                     self.direct_seen = "stopped".to_string();
                     self.camera_enabled = false;
                     self.clear_camera_preview();
-                    let message = format!("{name} · {}", t("Câmera do celular desligada pelo computador"));
+                    let message = format!(
+                        "{name} · {}",
+                        t("Câmera do celular desligada pelo computador")
+                    );
                     log_line(&message);
                     self.status = message;
                     dirty = true;
@@ -2870,7 +2898,20 @@ impl Toma {
         let mut rows: Vec<AnyElement> = Vec::new();
         // Câmera direta só aparece conectada, cartão idêntico
         // à prévia: ponto verde, nome do aparelho e rede local.
-        if let Some(direct_camera::DirectStatus::Connected { name, stats, weak, codec, codec_fallback, bitrate_kbps, bitrate_mode, fixed_bitrate_warning, jitter_dropped, recovering, .. }) = self.direct_status() {
+        if let Some(direct_camera::DirectStatus::Connected {
+            name,
+            stats,
+            weak,
+            codec,
+            codec_fallback,
+            bitrate_kbps,
+            bitrate_mode,
+            fixed_bitrate_warning,
+            jitter_dropped,
+            recovering,
+            ..
+        }) = self.direct_status()
+        {
             let chosen = self.direct_selected;
             rows.push(
                 div()
@@ -3489,7 +3530,9 @@ impl Toma {
             }
             Err(message) => {
                 self.error_banner = Some(message.clone());
-                log_line(&format!("atualização {tag} não abriu o instalador: {message}"));
+                log_line(&format!(
+                    "atualização {tag} não abriu o instalador: {message}"
+                ));
                 false
             }
         }
@@ -3549,9 +3592,7 @@ impl Toma {
                 _ => {}
             }
         }
-        if self.update_waiting_recording
-            && self.recorder.state != RecorderState::Recording
-        {
+        if self.update_waiting_recording && self.recorder.state != RecorderState::Recording {
             dirty |= self.install_update_if_ready("gravação parou");
         }
         dirty
@@ -3714,15 +3755,41 @@ impl Toma {
     }
 
     fn poll_monitor_inner(&mut self, dirty: &mut bool) {
+        if self
+            .monitor_retry_at
+            .map(|at| Instant::now() >= at)
+            .unwrap_or(false)
+            && (self.monitor_tank || self.monitor_voice)
+            && self.monitor_output.is_none()
+            && self.monitor_opening.is_none()
+        {
+            self.monitor_retry_at = None;
+            self.monitor_blocked = false;
+            self.status = t("Retorno reconectando sem parar a gravação").to_string();
+            self.apply_monitor();
+            *dirty = true;
+        }
         if let Some(output) = &self.monitor_output {
             if let Some(error) = output.error() {
                 log_line(&format!("retorno parou: {error}"));
                 self.set_monitor_flags(false);
                 self.monitor_output = None;
                 self.monitor_output_device = None;
-                self.monitor_blocked = true;
-                self.monitor_error = Some(error.clone());
-                self.error_banner = Some(format!("{}: {error}", t("Retorno")));
+                if toma_core::monitor_error_is_device_invalidated(&error)
+                    && self.monitor_retry_attempts < 5
+                {
+                    self.monitor_retry_attempts += 1;
+                    let delay =
+                        Duration::from_millis(500 * (1 << (self.monitor_retry_attempts - 1)));
+                    self.monitor_retry_at = Some(Instant::now() + delay);
+                    self.monitor_blocked = true;
+                    self.monitor_error = None;
+                    self.status = t("Retorno reconectando sem parar a gravação").to_string();
+                } else {
+                    self.monitor_blocked = true;
+                    self.monitor_error = Some(error.clone());
+                    self.error_banner = Some(format!("{}: {}", t("Retorno"), t("a saída de áudio foi invalidada pelo Windows e não voltou. A gravação continua.")));
+                }
                 *dirty = true;
                 return;
             }
@@ -3756,6 +3823,8 @@ impl Toma {
                 self.monitor_output_device = requested;
                 self.monitor_error = None;
                 self.monitor_blocked = false;
+                self.monitor_retry_attempts = 0;
+                self.monitor_retry_at = None;
                 self.set_monitor_flags(true);
             }
             Ok(Err(error)) => {
@@ -3774,8 +3843,20 @@ impl Toma {
                 log_line(&format!("retorno falhou: {error}"));
                 self.set_monitor_flags(false);
                 self.monitor_blocked = true;
-                self.monitor_error = Some(error.clone());
-                self.error_banner = Some(format!("{}: {error}", t("Retorno")));
+                if toma_core::monitor_error_is_device_invalidated(&error)
+                    && self.monitor_retry_attempts < 5
+                {
+                    self.monitor_retry_attempts += 1;
+                    self.monitor_retry_at = Some(
+                        Instant::now()
+                            + Duration::from_millis(500 * (1 << (self.monitor_retry_attempts - 1))),
+                    );
+                    self.monitor_error = None;
+                    self.status = t("Retorno reconectando sem parar a gravação").to_string();
+                } else {
+                    self.monitor_error = Some(error.clone());
+                    self.error_banner = Some(format!("{}: {error}", t("Retorno")));
+                }
             }
             Err(mpsc::TryRecvError::Empty) => {
                 // A abertura já tem prazo de 5 segundos na
@@ -4244,10 +4325,17 @@ impl Toma {
         }
         for slot in 0..3 {
             if self.capture_notice_pending[slot] {
-                let still_down = [ &self.tank_capture, &self.mic_capture, &self.broadcast_capture ][slot]
-                    .as_ref().map(|c| c.reconnecting()).unwrap_or(false);
+                let still_down = [
+                    &self.tank_capture,
+                    &self.mic_capture,
+                    &self.broadcast_capture,
+                ][slot]
+                    .as_ref()
+                    .map(|c| c.reconnecting())
+                    .unwrap_or(false);
                 let long_enough = self.capture_notice_since[slot]
-                    .map(|at| at.elapsed() > Duration::from_secs(4)).unwrap_or(false);
+                    .map(|at| at.elapsed() > Duration::from_secs(4))
+                    .unwrap_or(false);
                 if still_down && long_enough {
                     if let Some(message) = self.capture_notice_message[slot].take() {
                         self.error_banner = Some(message);
@@ -4362,13 +4450,24 @@ impl Toma {
                 // botão focado nem cartão. Só lista, captura,
                 // erro ou aviso novo marcam sujo.
                 let before_lists = (
-                    self.audio_devices.iter().map(|x| (x.name.clone(), x.active)).collect::<Vec<_>>(),
-                    self.render_devices.iter().map(|x| (x.name.clone(), x.active)).collect::<Vec<_>>(),
+                    self.audio_devices
+                        .iter()
+                        .map(|x| (x.name.clone(), x.active))
+                        .collect::<Vec<_>>(),
+                    self.render_devices
+                        .iter()
+                        .map(|x| (x.name.clone(), x.active))
+                        .collect::<Vec<_>>(),
                     self.cameras.clone(),
-                    self.audio_enum_failed, self.render_enum_failed, self.camera_enum_failed,
-                    self.tank_capture.is_some(), self.mic_capture.is_some(),
-                    self.broadcast_capture.is_some(), self.camera.is_some(),
-                    self.tank_error.clone(), self.voice_error.clone(),
+                    self.audio_enum_failed,
+                    self.render_enum_failed,
+                    self.camera_enum_failed,
+                    self.tank_capture.is_some(),
+                    self.mic_capture.is_some(),
+                    self.broadcast_capture.is_some(),
+                    self.camera.is_some(),
+                    self.tank_error.clone(),
+                    self.voice_error.clone(),
                 );
                 self.scan_in_flight = false;
                 self.scan_manual = false;
@@ -4633,15 +4732,30 @@ impl Toma {
                     self.refresh_library();
                 }
                 let after_lists = (
-                    self.audio_devices.iter().map(|x| (x.name.clone(), x.active)).collect::<Vec<_>>(),
-                    self.render_devices.iter().map(|x| (x.name.clone(), x.active)).collect::<Vec<_>>(),
+                    self.audio_devices
+                        .iter()
+                        .map(|x| (x.name.clone(), x.active))
+                        .collect::<Vec<_>>(),
+                    self.render_devices
+                        .iter()
+                        .map(|x| (x.name.clone(), x.active))
+                        .collect::<Vec<_>>(),
                     self.cameras.clone(),
-                    self.audio_enum_failed, self.render_enum_failed, self.camera_enum_failed,
-                    self.tank_capture.is_some(), self.mic_capture.is_some(),
-                    self.broadcast_capture.is_some(), self.camera.is_some(),
-                    self.tank_error.clone(), self.voice_error.clone(),
+                    self.audio_enum_failed,
+                    self.render_enum_failed,
+                    self.camera_enum_failed,
+                    self.tank_capture.is_some(),
+                    self.mic_capture.is_some(),
+                    self.broadcast_capture.is_some(),
+                    self.camera.is_some(),
+                    self.tank_error.clone(),
+                    self.voice_error.clone(),
                 );
-                if before_lists != after_lists || !notices.is_empty() || d.manual_refresh || !was_loaded {
+                if before_lists != after_lists
+                    || !notices.is_empty()
+                    || d.manual_refresh
+                    || !was_loaded
+                {
                     dirty = true;
                 }
                 if self.refresh_queued {
@@ -4703,7 +4817,25 @@ impl Toma {
     fn video_diagnostic(&self) -> String {
         if self.direct_selected {
             let estado = match self.direct_status() {
-                Some(direct_camera::DirectStatus::Connected { name, stats, weak, level, bytes_received, delivered_fps, delivered_mbps, decode_errors, frame_age_ms, codec, codec_fallback, bitrate_kbps, bitrate_mode, fixed_bitrate_warning, jitter_dropped, recovering, .. }) => {
+                Some(direct_camera::DirectStatus::Connected {
+                    name,
+                    stats,
+                    weak,
+                    level,
+                    bytes_received,
+                    delivered_fps,
+                    delivered_mbps,
+                    decode_errors,
+                    frame_age_ms,
+                    codec,
+                    codec_fallback,
+                    bitrate_kbps,
+                    bitrate_mode,
+                    fixed_bitrate_warning,
+                    jitter_dropped,
+                    recovering,
+                    ..
+                }) => {
                     // Codec em uso sempre nomeado, junto do
                     // bitrate. No fixo não há nível de escada:
                     // o modo e o valor tomam o lugar dele. Na
@@ -4728,7 +4860,9 @@ impl Toma {
                     };
                     let mut avisos: Vec<&str> = Vec::new();
                     if recovering {
-                        avisos.push(t("Imagem travada, recuperando automaticamente sem parar a gravação"));
+                        avisos.push(t(
+                            "Imagem travada, recuperando automaticamente sem parar a gravação",
+                        ));
                     }
                     if codec_fallback {
                         avisos.push(t("H.265 não passou no teste do celular, usando H.264"));
@@ -4749,7 +4883,10 @@ impl Toma {
                     format!("{} ({reason})", t("A conexão com o celular caiu. Esperando ele voltar com o mesmo código."))
                 }
                 Some(direct_camera::DirectStatus::Stopped { name }) => {
-                    format!("{name} · {}", t("Câmera do celular desligada pelo computador"))
+                    format!(
+                        "{name} · {}",
+                        t("Câmera do celular desligada pelo computador")
+                    )
                 }
                 _ => t("Esperando o celular conectar").to_string(),
             };
@@ -4812,7 +4949,9 @@ impl Toma {
                             // Teto duro do cache da biblioteca:
                             // sem ele cada arquivo novo ficava
                             // para sempre na memória.
-                            if self.probe_cache.len() >= 200 { self.probe_cache.clear(); }
+                            if self.probe_cache.len() >= 200 {
+                                self.probe_cache.clear();
+                            }
                             self.probe_cache.insert(cache_key, probed.clone());
                             probed
                         }
@@ -5288,7 +5427,7 @@ impl Toma {
         // gravando sozinho sem o usuário saber.
         self.apply_gains();
         if has_video {
-            let quality = toma_core::QUALITIES[self.quality.min(4)];
+            let quality = toma_core::QUALITIES[self.quality.min(6)];
             let (rw, rh) = toma_core::recording_size(w, h, quality);
             self.rec_fps = quality.fps;
             let chosen = record::ENCODERS[self.encoder.min(7)];
@@ -5766,7 +5905,7 @@ impl Toma {
     }
 
     fn cycle_quality(&mut self) {
-        self.quality = (self.quality + 1) % 5;
+        self.quality = (self.quality + 1) % 7;
         self.persist();
     }
 
@@ -6613,7 +6752,6 @@ impl Toma {
                 t("Retorno pelo PC tem atraso. Caixa perto do microfone pode microfonar. Fone direto no Tank-G é o retorno sem atraso.").to_string()))
     }
 
-
     /// Dá foco de teclado de verdade ao campo: marca o
     /// campo ativo, põe o cursor no fim, seleciona tudo
     /// quando pedido e foca a raiz no GPUI, que é quem
@@ -6629,31 +6767,51 @@ impl Toma {
     fn text_field_view(&self, text: &str, focused: bool) -> Div {
         let mut view = div().flex().flex_wrap().items_center();
         if !focused {
-            return view.child(if text.is_empty() { " ".to_string() } else { text.to_string() });
+            return view.child(if text.is_empty() {
+                " ".to_string()
+            } else {
+                text.to_string()
+            });
         }
         let cursor = self.text_cursor.min(text.len());
         let (sel_start, sel_end) = match self.text_anchor {
-            Some(anchor) if anchor != cursor => {
-                (anchor.min(cursor).min(text.len()), anchor.max(cursor).min(text.len()))
-            }
+            Some(anchor) if anchor != cursor => (
+                anchor.min(cursor).min(text.len()),
+                anchor.max(cursor).min(text.len()),
+            ),
             _ => (cursor, cursor),
         };
         let push = |view: Div, chunk: &str, selected: bool| {
             if chunk.is_empty() {
                 view
             } else if selected {
-                view.child(div().bg(rgb(AMBER)).text_color(rgb(0x1c1005)).child(chunk.to_string()))
+                view.child(
+                    div()
+                        .bg(rgb(AMBER))
+                        .text_color(rgb(0x1c1005))
+                        .child(chunk.to_string()),
+                )
             } else {
                 view.child(chunk.to_string())
             }
         };
         view = push(view, &text[..sel_start], false);
         if sel_start == cursor {
-            view = view.child(div().text_color(rgb(0xfbbf24)).font_weight(FontWeight::BOLD).child("|"));
+            view = view.child(
+                div()
+                    .text_color(rgb(0xfbbf24))
+                    .font_weight(FontWeight::BOLD)
+                    .child("|"),
+            );
         }
         view = push(view, &text[sel_start..sel_end], sel_end > sel_start);
         if sel_end == cursor && sel_start != cursor {
-            view = view.child(div().text_color(rgb(0xfbbf24)).font_weight(FontWeight::BOLD).child("|"));
+            view = view.child(
+                div()
+                    .text_color(rgb(0xfbbf24))
+                    .font_weight(FontWeight::BOLD)
+                    .child("|"),
+            );
         }
         view = push(view, &text[sel_end..], false);
         view
@@ -7482,7 +7640,10 @@ impl Toma {
                                 cx.notify();
                             }))
                             .child(
-                                div().flex().items_center().gap_1()
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
                                     .child(format!("{}: ", t("Buscar pelo nome")))
                                     .child(self.text_field_view(
                                         &self.library_search.clone(),
@@ -9250,43 +9411,43 @@ fn main() {
     }
     let resultado = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         Application::new().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Toma".into()),
+            let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Toma".into()),
+                        ..Default::default()
+                    }),
+                    // Janela livre: maximizar e tela cheia liberados,
+                    // exceção decidida em 2026-12-24. Sem tamanho
+                    // máximo, só mínimo para nada cortar.
+                    is_resizable: true,
+                    window_min_size: Some(size(px(980.), px(620.))),
                     ..Default::default()
-                }),
-                // Janela livre: maximizar e tela cheia liberados,
-                // exceção decidida em 2026-12-24. Sem tamanho
-                // máximo, só mínimo para nada cortar.
-                is_resizable: true,
-                window_min_size: Some(size(px(980.), px(620.))),
-                ..Default::default()
-            },
-            |_, cx| cx.new(Toma::new),
-        )
-        .expect("abrir a janela do Toma");
-        // Janela destruída encerra de verdade: captura,
-        // retorno e ffmpeg encerram com o processo. Esconder
-        // para a bandeja não passa por aqui, a janela não é
-        // destruída, só some.
-        cx.on_window_closed(|cx| {
-            marcar_motivo_saida("janela principal destruída, encerrando o Toma");
-            // Janela morta com processo vivo foi o crash de
-            // 2026-12-31: encerramento travado deixava o Toma
-            // sem janela na bandeja. Prazo curto e saída
-            // forçada registrada, nunca zumbi.
-            std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_secs(3));
-                log_line("encerramento travou depois da janela destruída, saída forçada");
-                std::process::exit(0);
-            });
-            cx.quit();
-        })
-        .detach();
-        cx.activate(true);
+                },
+                |_, cx| cx.new(Toma::new),
+            )
+            .expect("abrir a janela do Toma");
+            // Janela destruída encerra de verdade: captura,
+            // retorno e ffmpeg encerram com o processo. Esconder
+            // para a bandeja não passa por aqui, a janela não é
+            // destruída, só some.
+            cx.on_window_closed(|cx| {
+                marcar_motivo_saida("janela principal destruída, encerrando o Toma");
+                // Janela morta com processo vivo foi o crash de
+                // 2026-12-31: encerramento travado deixava o Toma
+                // sem janela na bandeja. Prazo curto e saída
+                // forçada registrada, nunca zumbi.
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_secs(3));
+                    log_line("encerramento travou depois da janela destruída, saída forçada");
+                    std::process::exit(0);
+                });
+                cx.quit();
+            })
+            .detach();
+            cx.activate(true);
         })
     }));
     if resultado.is_err() {
@@ -9347,7 +9508,10 @@ mod config_tests {
                 "direct_keep_pairing=1\ndirect_pairing_code={code}\ndirect_pairing_name=Galaxy S25+\n"
             ));
             assert_eq!(loaded.direct_pairing_code, None, "código {code:?}");
-            assert_eq!(loaded.direct_pairing_name, None, "nome sem código sai junto");
+            assert_eq!(
+                loaded.direct_pairing_name, None,
+                "nome sem código sai junto"
+            );
         }
         assert!(valid_pairing_code("000000"));
         assert!(!valid_pairing_code("00000"));
@@ -9358,7 +9522,6 @@ mod config_tests {
         );
         assert_eq!(clean_pairing_name("   "), None);
     }
-
 
     #[test]
     fn compensacao_de_afinacao_ida_e_volta_na_config() {
@@ -9378,7 +9541,6 @@ mod config_tests {
         assert_eq!(loaded.tank_pitch_semitones, -2.0);
         assert_eq!(loaded.tank_pitch_cents, -50);
     }
-
 
     #[test]
     fn atualizacao_automatica_ida_e_volta_na_config() {
