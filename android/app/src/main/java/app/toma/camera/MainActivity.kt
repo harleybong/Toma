@@ -290,7 +290,13 @@ class MainActivity : ComponentActivity() {
     }
 
     // ---- botão Reconectar ----------------------------------------
-    // Visível só sem transmissão boa: desconectado (IDLE, depois
+    // Na tela inicial, antes de conectar: com pareamento
+    // guardado e serviço parado, o cartão do computador já
+    // pareado fica no topo, acima do QR e do manual, com
+    // Reconectar sem QR novo nem código digitado. Sem
+    // pareamento guardado o cartão não aparece e o fluxo de
+    // parear é o de sempre. Também visível sem transmissão
+    // boa: desconectado (IDLE, depois
     // de parar, do limite de segundo plano ou de queda longa),
     // conectando, reconectando e parado com o controle fechado.
     // Transmitindo bem não aparece; recusado também não, porque
@@ -459,17 +465,27 @@ class MainActivity : ComponentActivity() {
         if (card.visibility != View.VISIBLE) return
         val pairing = reconnectPairing()
         val host = pairing?.host ?: pairingLabel
-        val (title, titleColor) = when (state) {
-            StreamService.State.STREAMING ->
-                getString(R.string.streaming) to green
-            StreamService.State.CONNECTING ->
-                getString(R.string.connecting, host) to amber
-            StreamService.State.RECONNECTING ->
-                getString(R.string.reconnecting) to amber
-            StreamService.State.STOPPED_BY_PC ->
-                getString(R.string.stopped_by_pc) to textMuted
-            StreamService.State.IDLE, StreamService.State.REFUSED ->
-                getString(R.string.disconnected) to red
+        // Antes de conectar, com pareamento guardado: o
+        // cartão anuncia o computador já pareado em vez de
+        // um desconectado vermelho, é o caminho de volta
+        // sem QR nem código logo na abertura da tela.
+        val savedBeforeConnect = state == StreamService.State.IDLE &&
+            showReconnect && savedPairing() != null
+        val (title, titleColor) = when {
+            savedBeforeConnect ->
+                getString(R.string.reconnect_saved_title) to amber
+            else -> when (state) {
+                StreamService.State.STREAMING ->
+                    getString(R.string.streaming) to green
+                StreamService.State.CONNECTING ->
+                    getString(R.string.connecting, host) to amber
+                StreamService.State.RECONNECTING ->
+                    getString(R.string.reconnecting) to amber
+                StreamService.State.STOPPED_BY_PC ->
+                    getString(R.string.stopped_by_pc) to textMuted
+                StreamService.State.IDLE, StreamService.State.REFUSED ->
+                    getString(R.string.disconnected) to red
+            }
         }
         homeCardTitle?.text = "●  $title"
         homeCardTitle?.setTextColor(titleColor)

@@ -171,3 +171,32 @@ janelas seguidas depois da carência, liga o aviso de que o
 bitrate fixo pode não caber na rede, banner e cartão, sem
 trocar sozinho para adaptativo. O modo escolhido sobrevive
 ao desligar e religar a câmera pelo PC.
+
+## Imagem travada, recuperação na sessão, 1.5.6 e companheiro 1.1.5
+
+A publicação nunca bloqueia o decodificador: fila de
+publicação cheia descarta o quadro já decodificado e
+conta o descarte, nos caminhos de vídeo e JPEG. Era o elo
+que travava a cadeia inteira, publicação segurando a
+saída do ffmpeg, pipe cheio, ffmpeg sem ler a entrada,
+receptor parado em send com janela de taxa, PING e status
+parados e bitrate preso no topo. O envio de access unit
+ao decodificador tem prazo de 750 ms; estourado, ou com
+access unit chegando e nenhum quadro publicado há mais de
+2,5 s, o receptor reinicia decodificador e publicação,
+descarta access unit até keyframe com configuração, manda
+a linha `KEYFRAME` ao celular e baixa um nível adaptativo
+com `RATE n`, no máximo uma recuperação a cada 5 s e com
+registro no log. No bitrate fixo nenhum `RATE` sai. O
+companheiro responde a `KEYFRAME` segurando o envio até o
+quadro de sincronização com configuração; companheiro
+antigo ignora a linha desconhecida e o keyframe periódico
+dele destrava do mesmo jeito. Salto ou deriva do carimbo
+de captura reancora a publicação para trás em vez de
+congelar até um due distante, e descarte de publicação
+acima de um décimo dos quadros da janela de 1 s força a
+descida de nível e nunca conta como janela boa. Na tela
+inicial do companheiro, com pareamento guardado e antes
+de conectar, o cartão do computador já pareado mostra
+Reconectar sem QR nem código; sem pareamento guardado, o
+fluxo de parear é o de sempre.

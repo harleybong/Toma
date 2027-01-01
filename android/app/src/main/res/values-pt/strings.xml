@@ -55,6 +55,7 @@
     <string name="stopped_by_pc_hint">O computador desligou esta câmera e a notificação saiu. Ele pode tentar religar; se o Android pedir, abre o app e retoma aqui.</string>
     <string name="resume">Retomar transmissão</string>
     <string name="reconnect">Reconectar</string>
+    <string name="reconnect_saved_title">Computador já pareado</string>
     <string name="disconnected">Desconectado</string>
     <string name="reconnect_hint">Reconecta em %1$s com o pareamento guardado ou da última sessão, sem QR novo nem digitar o código.</string>
     <string name="bitrate">Bitrate</string>

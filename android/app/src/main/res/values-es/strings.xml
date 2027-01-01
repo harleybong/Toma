@@ -55,6 +55,7 @@
     <string name="stopped_by_pc_hint">La computadora apagó esta cámara y la notificación se fue. Puede intentar volver a encenderla; si Android lo pide, abre la app y reanuda aquí.</string>
     <string name="resume">Reanudar transmisión</string>
     <string name="reconnect">Reconectar</string>
+    <string name="reconnect_saved_title">Computadora ya emparejada</string>
     <string name="disconnected">Desconectado</string>
     <string name="reconnect_hint">Se reconecta a %1$s con el emparejamiento guardado o de la última sesión, sin QR nuevo ni escribir el código.</string>
     <string name="bitrate">Tasa de bits</string>

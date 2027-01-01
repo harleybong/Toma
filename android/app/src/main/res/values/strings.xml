@@ -55,6 +55,7 @@
     <string name="stopped_by_pc_hint">The computer turned this camera off and the notification went away. It can try to turn it back on; if Android asks, open the app and resume here.</string>
     <string name="resume">Resume streaming</string>
     <string name="reconnect">Reconnect</string>
+    <string name="reconnect_saved_title">Paired computer</string>
     <string name="disconnected">Disconnected</string>
     <string name="reconnect_hint">Reconnects to %1$s with the saved pairing or the last session, with no new QR code and no code to type.</string>
     <string name="bitrate">Bitrate</string>

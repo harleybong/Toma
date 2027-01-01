@@ -128,6 +128,15 @@ fn install_panic_hook() {
 struct PreviewShared {
     source: Mutex<Option<Arc<video_win::FrameSlot>>>,
     image: Mutex<Option<Arc<RenderImage>>>,
+    /// Quadros já pintados esperando sair do atlas do GPUI.
+    /// Cada RenderImage novo tem id novo e paint_image guarda
+    /// a textura no atlas até drop_image: sem liberar os
+    /// velhos, a prévia a 30 fps vazava memória até o OOM
+    /// que derrubou o Toma gravando em 2026-12-31, log com
+    /// ffmpeg Cannot allocate memory e processo sem linha
+    /// de saída. Fila de dois: o mais velho sai quando o
+    /// terceiro entra, longe da cena ainda na tela.
+    painted: Mutex<std::collections::VecDeque<Arc<RenderImage>>>,
     version: AtomicU64,
     active: AtomicBool,
     dark: AtomicBool,
@@ -156,6 +165,7 @@ impl PreviewShared {
         Arc::new(Self {
             source: Mutex::new(None),
             image: Mutex::new(None),
+            painted: Mutex::new(std::collections::VecDeque::new()),
             version: AtomicU64::new(0),
             active: AtomicBool::new(true),
             dark: AtomicBool::new(false),
@@ -371,6 +381,7 @@ fn preview_element(shared: &Arc<PreviewShared>) -> Div {
         None => (10., 10., 10., 10., 10., 10.),
     };
     let shared_for_canvas = Arc::clone(shared);
+    let shared_for_paint = Arc::clone(shared);
     div()
             .flex_1()
             .min_w(px(0.))
@@ -423,6 +434,19 @@ fn preview_element(shared: &Arc<PreviewShared>) -> Div {
                             // real da fonte, sem cortar nem
                             // esticar.
                             window.paint_quad(gpui::fill(rect_bounds, rgb(0x000000)));
+                            // Libera do atlas os quadros
+                            // velhos da prévia, senão cada
+                            // quadro novo vaza uma textura.
+                            if let Ok(mut painted) = shared_for_paint.painted.lock() {
+                                if painted.back().map(|old| old.id) != Some(image.id) {
+                                    painted.push_back(Arc::clone(&image));
+                                    while painted.len() > 2 {
+                                        if let Some(old) = painted.pop_front() {
+                                            let _ = window.drop_image(old);
+                                        }
+                                    }
+                                }
+                            }
                             let _ = window.paint_image(
                                 rect_bounds,
                                 gpui::Corners::default(), image, 0, false);
@@ -860,6 +884,8 @@ struct Toma {
     capture_reconnects_seen: [u32; 3],
     capture_notice_at: [Option<std::time::Instant>; 3],
     capture_notice_pending: [bool; 3],
+    capture_notice_since: [Option<std::time::Instant>; 3],
+    capture_notice_message: [Option<String>; 3],
     rec_dir: Option<PathBuf>,
     rec_audio: Vec<record::MuxAudio>,
     library: Vec<LibraryItem>,
@@ -1494,9 +1520,56 @@ fn show_in_folder(path: &PathBuf) {
     }
 }
 
+/// Recupera gravação interrompida por queda: pasta
+/// temporária com vídeo e WAVs vira MKV recuperado na
+/// abertura seguinte, sem apagar o temporário antes de o
+/// mux conferir. Instância única garante que nenhum outro
+/// Toma está gravando nessa pasta agora.
+fn recover_interrupted(folder: &str) {
+    let dir = PathBuf::from(folder);
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with('.') || !name.ends_with("-temp") { continue; }
+        let temp = entry.path();
+        let video = temp.join("video.mkv");
+        let mut audios = Vec::new();
+        for (file, title, role) in [
+            ("tank-g.wav", "Tank-G", record::AudioRole::Tank),
+            ("voz-broadcast.wav", "NVIDIA Broadcast", record::AudioRole::VoiceBroadcast),
+            ("am8-cru.wav", "Microfone", record::AudioRole::VoiceRaw),
+        ] {
+            let path = temp.join(file);
+            if path.exists() {
+                audios.push(record::MuxAudio { path, title: title.to_string(), role });
+            }
+        }
+        if !video.exists() && audios.is_empty() { continue; }
+        let stamp = name.trim_start_matches('.').trim_end_matches("-temp");
+        let out = dir.join(format!("recuperado-{stamp}.mkv"));
+        if out.exists() { continue; }
+        log_line(&format!("recuperando gravação interrompida de {}", temp.display()));
+        match record::mux_mkv(&video, &audios, &out, Some(&log_path()), false, None, None) {
+            Ok(()) => {
+                log_line(&format!("gravação recuperada em {}", out.display()));
+                let done = dir.join(format!(".{stamp}-recuperado"));
+                let _ = std::fs::rename(&temp, &done);
+            }
+            Err(e) => log_line(&format!("recuperação de {} falhou, temporário mantido: {e}", temp.display())),
+        }
+    }
+}
+
 impl Toma {
     fn new(cx: &mut Context<Self>) -> Self {
         let cfg = load_config();
+        {
+            let folder = cfg.folder.clone();
+            std::thread::Builder::new().name("toma-recuperacao".to_string())
+                .spawn(move || {
+                    let _ = std::panic::catch_unwind(|| recover_interrupted(&folder));
+                }).ok();
+        }
         i18n::set_lang(match cfg.lang {
             1 => i18n::Lang::En,
             2 => i18n::Lang::Es,
@@ -1817,6 +1890,8 @@ impl Toma {
             capture_reconnects_seen: [0; 3],
             capture_notice_at: [None; 3],
             capture_notice_pending: [false; 3],
+            capture_notice_since: [None; 3],
+            capture_notice_message: [None, None, None],
             rec_dir: None,
             rec_audio: Vec::new(),
             library: Vec::new(),
@@ -2795,7 +2870,7 @@ impl Toma {
         let mut rows: Vec<AnyElement> = Vec::new();
         // Câmera direta só aparece conectada, cartão idêntico
         // à prévia: ponto verde, nome do aparelho e rede local.
-        if let Some(direct_camera::DirectStatus::Connected { name, stats, weak, codec, codec_fallback, bitrate_kbps, bitrate_mode, fixed_bitrate_warning, jitter_dropped, .. }) = self.direct_status() {
+        if let Some(direct_camera::DirectStatus::Connected { name, stats, weak, codec, codec_fallback, bitrate_kbps, bitrate_mode, fixed_bitrate_warning, jitter_dropped, recovering, .. }) = self.direct_status() {
             let chosen = self.direct_selected;
             rows.push(
                 div()
@@ -2856,9 +2931,18 @@ impl Toma {
                             })
                             .child(
                                 div()
-                                    .text_color(rgb(if weak || fixed_bitrate_warning { 0xe8a33d } else { MUTED }))
+                                    .text_color(rgb(if weak || fixed_bitrate_warning || recovering { 0xe8a33d } else { MUTED }))
                                     .text_size(px(11.))
-                                    .child(if fixed_bitrate_warning {
+                                    .child(if recovering {
+                                        // Imagem travada em
+                                        // recuperação automática:
+                                        // aviso visível mesmo
+                                        // gravando, a gravação não
+                                        // para e a bomba duplica o
+                                        // último quadro até a
+                                        // imagem voltar.
+                                        format!("{} · {} {} · {} {}", t("Imagem travada, recuperando automaticamente sem parar a gravação"), stats.unique, t("quadros recebidos"), stats.dropped + stats.stale_dropped + jitter_dropped, t("descartados"))
+                                    } else if fixed_bitrate_warning {
                                         format!("{} · {} {} · {} {}", t("bitrate fixo pode não caber na rede"), stats.unique, t("quadros recebidos"), stats.dropped + stats.stale_dropped + jitter_dropped, t("descartados"))
                                     } else if weak && !bitrate_mode.is_fixed() {
                                         format!("{} · {} {} · {} {}", t("Rede fraca, taxa reduzida para manter a imagem"), stats.unique, t("quadros recebidos"), stats.dropped + stats.stale_dropped + jitter_dropped, t("descartados"))
@@ -4124,8 +4208,14 @@ impl Toma {
                 if show {
                     self.capture_notice_at[slot] = Some(std::time::Instant::now());
                     self.capture_notice_pending[slot] = true;
-                    self.status = message.clone();
-                    self.error_banner = Some(message);
+                    self.capture_notice_since[slot] = Some(std::time::Instant::now());
+                    self.capture_notice_message[slot] = Some(message.clone());
+                    // Queda que volta em segundos é só barra
+                    // de estado. Banner só se passar de 4 s
+                    // sem reconectar, conferido abaixo: era
+                    // banner repetido gravando por queda de
+                    // 2 s do Tank-G que já tinha voltado.
+                    self.status = message;
                 }
                 dirty = true;
             }
@@ -4145,9 +4235,25 @@ impl Toma {
                 log_line(&message);
                 if self.capture_notice_pending[slot] {
                     self.capture_notice_pending[slot] = false;
+                    self.capture_notice_since[slot] = None;
+                    self.capture_notice_message[slot] = None;
                     self.status = message;
                 }
                 dirty = true;
+            }
+        }
+        for slot in 0..3 {
+            if self.capture_notice_pending[slot] {
+                let still_down = [ &self.tank_capture, &self.mic_capture, &self.broadcast_capture ][slot]
+                    .as_ref().map(|c| c.reconnecting()).unwrap_or(false);
+                let long_enough = self.capture_notice_since[slot]
+                    .map(|at| at.elapsed() > Duration::from_secs(4)).unwrap_or(false);
+                if still_down && long_enough {
+                    if let Some(message) = self.capture_notice_message[slot].take() {
+                        self.error_banner = Some(message);
+                        dirty = true;
+                    }
+                }
             }
         }
         // Thread morta de vez, sem supervisor: só então derruba
@@ -4597,7 +4703,7 @@ impl Toma {
     fn video_diagnostic(&self) -> String {
         if self.direct_selected {
             let estado = match self.direct_status() {
-                Some(direct_camera::DirectStatus::Connected { name, stats, weak, level, bytes_received, delivered_fps, delivered_mbps, decode_errors, frame_age_ms, codec, codec_fallback, bitrate_kbps, bitrate_mode, fixed_bitrate_warning, jitter_dropped, .. }) => {
+                Some(direct_camera::DirectStatus::Connected { name, stats, weak, level, bytes_received, delivered_fps, delivered_mbps, decode_errors, frame_age_ms, codec, codec_fallback, bitrate_kbps, bitrate_mode, fixed_bitrate_warning, jitter_dropped, recovering, .. }) => {
                     // Codec em uso sempre nomeado, junto do
                     // bitrate. No fixo não há nível de escada:
                     // o modo e o valor tomam o lugar dele. Na
@@ -4621,6 +4727,9 @@ impl Toma {
                         format!("{} · nível {level}", codec.label())
                     };
                     let mut avisos: Vec<&str> = Vec::new();
+                    if recovering {
+                        avisos.push(t("Imagem travada, recuperando automaticamente sem parar a gravação"));
+                    }
                     if codec_fallback {
                         avisos.push(t("H.265 não passou no teste do celular, usando H.264"));
                     }
@@ -4700,6 +4809,10 @@ impl Toma {
                         Some(hit) => hit.clone(),
                         None => {
                             let probed = probe_mkv(&e.path());
+                            // Teto duro do cache da biblioteca:
+                            // sem ele cada arquivo novo ficava
+                            // para sempre na memória.
+                            if self.probe_cache.len() >= 200 { self.probe_cache.clear(); }
                             self.probe_cache.insert(cache_key, probed.clone());
                             probed
                         }
@@ -5257,7 +5370,9 @@ impl Toma {
                                     std::thread::sleep(deadline - now);
                                 }
                                 let frame = slot.as_ref().and_then(|s| s.latest());
-                                if let Some(frame) = frame {
+                                if let Some(frame) = frame.filter(|f| {
+                                    f.pixels.len() >= (f.width as usize) * (f.height as usize) * 4
+                                }) {
                                     if frame.seq != last_seq {
                                         last_seq = frame.seq;
                                         stats.unique += 1;
@@ -9159,6 +9274,15 @@ fn main() {
         // destruída, só some.
         cx.on_window_closed(|cx| {
             marcar_motivo_saida("janela principal destruída, encerrando o Toma");
+            // Janela morta com processo vivo foi o crash de
+            // 2026-12-31: encerramento travado deixava o Toma
+            // sem janela na bandeja. Prazo curto e saída
+            // forçada registrada, nunca zumbi.
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(3));
+                log_line("encerramento travou depois da janela destruída, saída forçada");
+                std::process::exit(0);
+            });
             cx.quit();
         })
         .detach();

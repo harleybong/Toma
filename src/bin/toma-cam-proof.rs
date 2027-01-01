@@ -46,6 +46,13 @@ mod record {
         None
     }
 }
+mod windows {
+    /// Na prova o log da recuperação vai para a saída, no
+    /// app vai para Vídeos/Toma/toma.log.
+    pub fn log_janela(mensagem: &str) {
+        println!("log: {mensagem}");
+    }
+}
 mod video_win {
     use std::sync::{Arc, Mutex};
     #[derive(Clone)]

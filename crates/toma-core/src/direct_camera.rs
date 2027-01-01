@@ -657,6 +657,25 @@ impl WindowController {
         self.blocked_up_windows = 0;
     }
 
+    /// Desce um nível na hora, fora da janela: recuperação
+    /// de imagem travada no receptor, que reinicia o
+    /// decodificador e pede keyframe ao celular. A descida
+    /// tem a mesma carência de transição e trava de volta
+    /// da perda provada, para não oscilar logo depois.
+    /// No fundo da escada devolve None, não há para onde
+    /// descer.
+    fn force_down(&mut self) -> Option<usize> {
+        self.good_windows = 0;
+        self.bad_windows = 0;
+        if self.level >= self.max_level {
+            return None;
+        }
+        self.level += 1;
+        self.grace_windows = 1;
+        self.blocked_up_windows = 10;
+        Some(self.level)
+    }
+
     /// Devolve o nível novo quando muda, para mandar
     /// `RATE n`. `expected_fps` é o fps pedido no nível
     /// atual e `window_ms` a duração real da janela medida.
@@ -666,6 +685,30 @@ impl WindowController {
         window_ms: u32,
         expected_fps: u32,
     ) -> Option<usize> {
+        self.observe_window_with_drops(frames, window_ms, expected_fps, 0)
+    }
+
+    /// Janela contando também o descarte de publicação, o
+    /// quadro já decodificado que o buffer de jitter ou a
+    /// fila cheia jogaram fora. Descarte acima de um décimo
+    /// dos quadros recebidos na janela é perda provada na
+    /// hora e força a descida, mesmo com fps entregue alto:
+    /// era a rajada depois de um bloqueio contando como
+    /// janela boa e mantendo 8 Mbps com a imagem travada e
+    /// descarte em massa. Janela com menos de 10 quadros é
+    /// amostra curta demais para forçar, um descarte nela
+    /// não prova nada. Janela com descarte alto nunca conta
+    /// como boa, nem no fundo da escada.
+    fn observe_window_with_drops(
+        &mut self,
+        frames: u32,
+        window_ms: u32,
+        expected_fps: u32,
+        publication_dropped: u32,
+    ) -> Option<usize> {
+        if frames >= 10 && publication_dropped as u64 * 10 > frames as u64 {
+            return self.force_down();
+        }
         if window_ms == 0 || expected_fps == 0 {
             return None;
         }
@@ -750,6 +793,23 @@ impl AdaptiveRate {
     pub fn observe_window(&mut self, frames: u32, window_ms: u32) -> Option<usize> {
         let expected = self.current().fps;
         self.inner.observe_window(frames, window_ms, expected)
+    }
+    /// Janela com o descarte de publicação da janela:
+    /// descarte alto força a descida, ver WindowController.
+    pub fn observe_window_with_drops(
+        &mut self,
+        frames: u32,
+        window_ms: u32,
+        publication_dropped: u32,
+    ) -> Option<usize> {
+        let expected = self.current().fps;
+        self.inner
+            .observe_window_with_drops(frames, window_ms, expected, publication_dropped)
+    }
+    /// Desce um nível na hora, recuperação de imagem
+    /// travada. None no fundo da escada.
+    pub fn force_down(&mut self) -> Option<usize> {
+        self.inner.force_down()
     }
 }
 
@@ -850,12 +910,43 @@ impl VideoAdaptiveRate {
     /// adaptativo. No fixo devolve sempre None, é a decisão
     /// de não adaptar, e só atualiza o aviso.
     pub fn observe_window(&mut self, frames: u32, window_ms: u32) -> Option<usize> {
+        self.observe_window_with_drops(frames, window_ms, 0)
+    }
+    /// Janela com o descarte de publicação da janela: no
+    /// adaptativo, descarte alto força a descida mesmo com
+    /// fps entregue alto, a rajada pós-bloqueio não conta
+    /// como janela boa. No fixo não há descida para forçar,
+    /// a escolha é da pessoa; o descarte alto conta como
+    /// janela baixa para o aviso de que o fixo pode não
+    /// caber, igual a fps entregue baixo.
+    pub fn observe_window_with_drops(
+        &mut self,
+        frames: u32,
+        window_ms: u32,
+        publication_dropped: u32,
+    ) -> Option<usize> {
         if self.mode.is_fixed() {
-            self.observe_fixed_window(frames, window_ms);
+            let drop_heavy =
+                frames >= 10 && publication_dropped as u64 * 10 > frames as u64;
+            self.observe_fixed_window(if drop_heavy { 0 } else { frames }, window_ms);
             return None;
         }
-        self.inner
-            .observe_window(frames, window_ms, VIDEO_TARGET_FPS)
+        self.inner.observe_window_with_drops(
+            frames,
+            window_ms,
+            VIDEO_TARGET_FPS,
+            publication_dropped,
+        )
+    }
+    /// Desce um nível na hora, recuperação de imagem
+    /// travada no receptor. No fixo devolve None e não
+    /// mexe em nada: quem escolheu o bitrate foi a pessoa
+    /// no celular, o receptor não atropela com RATE.
+    pub fn force_down(&mut self) -> Option<usize> {
+        if self.mode.is_fixed() {
+            return None;
+        }
+        self.inner.force_down()
     }
     fn observe_fixed_window(&mut self, frames: u32, window_ms: u32) {
         if window_ms == 0 {
@@ -1386,6 +1477,14 @@ pub struct JitterPlayout {
 /// os quadros mais velhos em vez de acumular atraso.
 pub const JITTER_MAX_QUEUE: usize = 6;
 
+/// Teto de futuro da hora marcada: quadro com due além da
+/// chegada mais isto é salto ou deriva do carimbo de
+/// captura, não espera de verdade. A linha do tempo
+/// reancora para trás e o quadro sai no atraso alvo, em
+/// vez de congelar a imagem até o due distante enquanto a
+/// fila cheia descarta os seguintes em massa.
+pub const JITTER_MAX_FUTURE_US: i64 = 250_000;
+
 impl JitterPlayout {
     pub fn new(fps_milli: u32) -> Self {
         let fps_milli = fps_milli.clamp(1_000, 120_000) as i64;
@@ -1474,6 +1573,23 @@ impl JitterPlayout {
                 *queued_due += shift;
             }
             due = arrival_us;
+        }
+        if due > arrival_us + JITTER_MAX_FUTURE_US {
+            // Salto ou deriva do carimbo empurrou o due para
+            // o futuro distante: sem reancorar, a publicação
+            // congela até lá e a fila no teto descarta os
+            // quadros seguintes em massa, imagem travada com
+            // AU chegando. Reancora para trás até o atraso
+            // alvo, fila e âncora juntas para a ordem se
+            // manter; quem já esperava pode vencer na hora e
+            // o pop_due descarta o velho do meio, no máximo
+            // a fila guardada, nunca a leva seguinte.
+            let shift = arrival_us + self.target_delay_us - due;
+            self.anchor_playout_us += shift;
+            for (_, _, queued_due) in self.queue.iter_mut() {
+                *queued_due += shift;
+            }
+            due = arrival_us + self.target_delay_us;
         }
         self.queue.push_back((seq, capture_us, due));
         while self.queue.len() > JITTER_MAX_QUEUE {
@@ -1597,6 +1713,84 @@ mod rate_tests {
         feed(&mut rate, &[0, 0, 0, 0, 0]);
         assert_eq!(rate.level(), 4);
         assert_eq!(rate.observe_window(0, 1000), None);
+    }
+
+    #[test]
+    fn descarte_de_publicacao_forca_descida_e_nunca_conta_boa() {
+        // Rajada pós-bloqueio: fps entregue alto, mas um
+        // quinto dos quadros descartados na publicação.
+        // Sem contar o descarte era janela boa e a taxa
+        // ficava no topo com a imagem travada.
+        let mut rate = VideoAdaptiveRate::new();
+        rate.observe_window(30, 1000);
+        assert_eq!(rate.observe_window(30, 1000), Some(0), "topo, 8 Mbps");
+        assert_eq!(
+            rate.observe_window_with_drops(30, 1000, 7),
+            Some(1),
+            "descarte acima de um décimo força a descida na hora"
+        );
+        assert_eq!(rate.bitrate_kbps(), 5000);
+        // Descarte alto repetido segue descendo, nunca sobe.
+        assert_eq!(rate.observe_window_with_drops(30, 1000, 7), Some(2));
+        assert_eq!(rate.observe_window_with_drops(30, 1000, 7), Some(3));
+        assert_eq!(rate.observe_window_with_drops(30, 1000, 7), Some(4));
+        assert_eq!(
+            rate.observe_window_with_drops(30, 1000, 7),
+            None,
+            "no fundo não desce além, mas também não conta boa"
+        );
+        for _ in 0..4 {
+            assert_eq!(rate.observe_window_with_drops(30, 1000, 7), None);
+        }
+        assert_eq!(rate.level(), 4, "janela com descarte alto nunca sobe");
+        // Descarte baixo, até um décimo, é janela normal:
+        // rede boa sobe como sempre depois da trava.
+        let mut rate = VideoAdaptiveRate::new();
+        assert_eq!(rate.observe_window_with_drops(30, 1000, 3), None);
+        assert_eq!(rate.observe_window_with_drops(30, 1000, 3), Some(0));
+        // Amostra curta não força: 2 quadros com 1 descarte
+        // é partida, não prova de perda.
+        let mut rate = VideoAdaptiveRate::new();
+        rate.observe_window(30, 1000);
+        assert_eq!(rate.observe_window(30, 1000), Some(0));
+        assert_eq!(rate.observe_window_with_drops(2, 1000, 1), None);
+        assert_eq!(rate.level(), 0);
+        // Reserva JPEG, mesma regra na escada dela.
+        let mut rate = AdaptiveRate::new();
+        feed(&mut rate, &[14, 15]);
+        assert_eq!(rate.level(), 0);
+        assert_eq!(rate.observe_window_with_drops(24, 1000, 6), Some(1));
+        // Fixo: descarte alto não manda RATE, alimenta o
+        // aviso de que o fixo pode não caber.
+        let mut rate = VideoAdaptiveRate::with_mode(BitrateMode::Fixed { kbps: 12000 });
+        for _ in 0..10 {
+            assert_eq!(rate.observe_window_with_drops(30, 1000, 9), None);
+        }
+        assert_eq!(rate.bitrate_kbps(), 12000, "fixo não é atropelado");
+        assert!(rate.fixed_warning(), "descarte alto sustentado avisa");
+    }
+
+    #[test]
+    fn descida_forcada_da_recuperacao() {
+        // Recuperação de imagem travada desce um nível por
+        // vez, com trava de volta, e para no fundo.
+        let mut rate = VideoAdaptiveRate::new();
+        rate.observe_window(30, 1000);
+        assert_eq!(rate.observe_window(30, 1000), Some(0));
+        assert_eq!(rate.force_down(), Some(1));
+        assert_eq!(rate.bitrate_kbps(), 5000);
+        for _ in 0..4 {
+            assert_eq!(rate.observe_window(30, 1000), None, "trava de volta");
+        }
+        assert_eq!(rate.level(), 1);
+        assert_eq!(rate.force_down(), Some(2));
+        assert_eq!(rate.force_down(), Some(3));
+        assert_eq!(rate.force_down(), Some(4));
+        assert_eq!(rate.force_down(), None, "fundo da escada");
+        // Fixo nunca desce pelo receptor.
+        let mut rate = VideoAdaptiveRate::with_mode(BitrateMode::Fixed { kbps: 8000 });
+        assert_eq!(rate.force_down(), None);
+        assert_eq!(rate.bitrate_kbps(), 8000);
     }
 
     #[test]
@@ -2315,5 +2509,127 @@ mod jitter_tests {
         playout.push(13, 0, 1_600_000);
         assert_eq!(playout.dropped, 10);
         assert_eq!(playout.pop_due(1_683_332), Some(13));
+    }
+
+    #[test]
+    fn jitter_salto_de_carimbo_nao_congela_nem_descarta_em_massa() {
+        // Carimbo de captura salta meio segundo para a
+        // frente no meio do fluxo, deriva ou troca de
+        // relógio do celular, e depois segue espaçado a
+        // 30 fps. Sem reancorar para trás, o due do quadro
+        // do salto ficava meio segundo no futuro, a imagem
+        // congelava até lá e a fila no teto descartava os
+        // seguintes em massa.
+        let interval = 33_333i64;
+        let mut playout = JitterPlayout::new(30_000);
+        let mut published: Vec<(u64, i64)> = Vec::new();
+        let mut capture = 0i64;
+        let mut arrival = 0i64;
+        for seq in 0..60u64 {
+            if seq == 20 {
+                capture += 500_000;
+            }
+            playout.push(seq, capture, arrival);
+            // Publica tudo que venceu até a chegada do
+            // próximo, como a thread de publicação faz.
+            let until = arrival + interval;
+            let mut now = arrival;
+            while now < until {
+                while let Some(done) = playout.pop_due(now) {
+                    published.push((done, now));
+                }
+                now += 1_000;
+            }
+            capture += interval;
+            arrival += interval;
+        }
+        // Drena o resto no ritmo.
+        let mut now = arrival;
+        while published.len() + playout.dropped as usize <= 60 && now < arrival + 1_000_000 {
+            while let Some(done) = playout.pop_due(now) {
+                published.push((done, now));
+            }
+            now += 1_000;
+            if playout.queued() == 0 {
+                break;
+            }
+        }
+        eprintln!(
+            "salto de carimbo: publicados {} descartados {}",
+            published.len(),
+            playout.dropped
+        );
+        assert_eq!(published.len() as u64 + playout.dropped, 60);
+        assert!(
+            playout.dropped <= 3,
+            "salto não descarta em massa: {}",
+            playout.dropped
+        );
+        // O quadro do salto publica no atraso alvo depois
+        // da chegada dele, não meio segundo depois.
+        let jump_arrival = 20 * interval;
+        let jump_published = published
+            .iter()
+            .find(|(seq, _)| *seq == 20)
+            .map(|(_, at)| *at)
+            .expect("quadro do salto publicado");
+        assert!(
+            jump_published - jump_arrival <= 120_000,
+            "salto publicou {} us depois da chegada",
+            jump_published - jump_arrival
+        );
+        // E o fluxo depois do salto segue publicando no
+        // ritmo, sem buraco de congelamento.
+        let last = published.last().expect("publicou até o fim");
+        assert_eq!(last.0, 59);
+        assert!(last.1 - 59 * interval <= 200_000, "fim atrasado: {}", last.1);
+    }
+
+    #[test]
+    fn jitter_deriva_de_carimbo_reancora_sem_travar() {
+        // Deriva lenta: carimbo anda 36 ms por quadro com
+        // chegada a 33,3 ms, o due foge para o futuro aos
+        // poucos. A reancoragem segura o atraso perto do
+        // alvo em vez de acumular até congelar; o que ela
+        // não faz é publicar mais rápido que o carimbo
+        // espaça, então algum descarte de fila continua
+        // existindo com relógio 8 por cento rápido.
+        // Simulação orientada a eventos, como a thread de
+        // publicação: acorda no due, não só na chegada.
+        let interval = 33_333i64;
+        let frames = 300u64;
+        let mut playout = JitterPlayout::new(30_000);
+        let mut published = 0u64;
+        let mut next_push = 0u64;
+        let mut now = 0i64;
+        let end = frames as i64 * interval + 1_000_000;
+        while now <= end {
+            while next_push < frames && next_push as i64 * interval <= now {
+                let arrival = next_push as i64 * interval;
+                playout.push(next_push, next_push as i64 * 36_000, arrival);
+                assert!(
+                    playout
+                        .next_due_us()
+                        .map(|due| due - arrival)
+                        .unwrap_or(0)
+                        <= JITTER_MAX_FUTURE_US,
+                    "due fugiu para o futuro no quadro {next_push}"
+                );
+                next_push += 1;
+            }
+            while playout.pop_due(now).is_some() {
+                published += 1;
+            }
+            if next_push >= frames && playout.queued() == 0 {
+                break;
+            }
+            now += 1_000;
+        }
+        eprintln!(
+            "deriva de carimbo: publicados {published} descartados {}",
+            playout.dropped
+        );
+        assert_eq!(published + playout.dropped, frames);
+        assert!(published >= 240, "publicados com deriva: {published}");
     }
 }

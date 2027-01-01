@@ -1,6 +1,6 @@
 [package]
 name = "toma-core"
-version = "1.5.4"
+version = "1.5.6"
 edition = "2021"
 license = "MIT"
 description = "Núcleo testável do Toma, sem interface e sem hardware"

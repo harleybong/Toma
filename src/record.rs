@@ -681,8 +681,19 @@ pub fn mux_mkv(
         }
         MixPlan { filter, ..plan }
     };
-    if let Some(graph) = &plan.filter {
-        cmd.args(["-filter_complex", graph]);
+    // Faixas separadas passam pela mesma normalização de
+    // carimbo da mistura: aresample com first_pts zero.
+    // Sem isso a separada do Tank-G, FLAC direto a 44,1 kHz,
+    // podia nascer deslocada da mistura, que o filtro já
+    // alinhava, e ele ouviu a separada atrasada com a
+    // mistura sincronizada. Taxa e amostras não mudam.
+    let mut graph = plan.filter.clone().unwrap_or_default();
+    for i in 0..audios.len() {
+        if !graph.is_empty() { graph.push(';'); }
+        graph.push_str(&format!("[{}:a]aresample=async=1:first_pts=0[sep{i}]", i + audio_offset));
+    }
+    if !graph.is_empty() {
+        cmd.args(["-filter_complex", &graph]);
     }
     if has_video {
         cmd.args(["-map", "0:v:0"]);
@@ -711,7 +722,7 @@ pub fn mux_mkv(
         ]);
     }
     for (i, audio) in audios.iter().enumerate() {
-        cmd.args(["-map", &format!("{}:a:0", i + audio_offset)]);
+        cmd.args(["-map", &format!("[sep{i}]")]);
         let idx = i + 1;
         cmd.args([
             &format!("-metadata:s:a:{idx}"),

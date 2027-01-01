@@ -853,7 +853,10 @@ mod win {
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
         COINIT_MULTITHREADED, STGM_READ,
     };
-    use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+    use windows::Win32::System::Threading::{
+        CreateEventW, GetCurrentThread, SetEvent, SetThreadPriority, WaitForSingleObject,
+        THREAD_PRIORITY_TIME_CRITICAL,
+    };
     use windows::Win32::System::Variant::VT_LPWSTR;
 
     // Valores conferidos na fonte da crate windows 0.61.3, nos
@@ -1216,11 +1219,16 @@ mod win {
                 continue;
             }
             let client = activate_client(device)?;
+            // Buffer quatro períodos, evento a cada período:
+            // buffer igual ao período não tinha folga e
+            // qualquer soluço da máquina invalidava a sessão
+            // exclusiva do Tank-G, 0x88890026 no meio da
+            // gravação. Latência maior não importa gravando.
             let result = unsafe {
                 client.Initialize(
                     share,
                     AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                    period,
+                    period * 4,
                     period,
                     format_ptr,
                     None,
@@ -1240,7 +1248,7 @@ mod win {
                         client.Initialize(
                             share,
                             AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                            aligned,
+                            aligned * 4,
                             aligned,
                             format_ptr,
                             None,
@@ -1700,6 +1708,8 @@ mod win {
         noise_floor: f32,
         session_peak: f32,
         peak_linear: f32,
+        writer_started: Option<Instant>,
+        drift_drop_frames: u64,
     }
 
     impl RecordingState {
@@ -1713,6 +1723,8 @@ mod win {
                 noise_floor: 0.0,
                 session_peak: 0.0,
                 peak_linear: 0.0,
+                writer_started: None,
+                drift_drop_frames: 0,
             }
         }
 
@@ -1730,6 +1742,8 @@ mod win {
             }
             self.open_path = None;
             self.writer_format = None;
+            self.writer_started = None;
+            self.drift_drop_frames = 0;
             self.sync_recording_open(shared);
         }
     }
@@ -1782,6 +1796,13 @@ mod win {
         init_tx: &mpsc::Sender<Result<InitInfo, String>>,
         log: fn(&str),
     ) -> Result<(), String> {
+        // Captura não pode esperar a interface nem a prévia:
+        // prioridade máxima de thread, o pacote do Tank-G
+        // tem prazo de milissegundos e atraso vira
+        // invalidação de recursos no Windows.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        }
         let _com = ComGuard::init()?;
         let mut state = RecordingState::new();
         let mut initialized = false;
@@ -2225,6 +2246,8 @@ mod win {
                     match WavWriter::open(path, format) {
                         Ok(open) => {
                             state.writer = Some(open);
+                            state.writer_started = Some(Instant::now());
+                            state.drift_drop_frames = 0;
                             state.open_path = Some(path.clone());
                             state.writer_format = Some(format.clone());
                         }
@@ -2268,15 +2291,17 @@ mod win {
                 let mut frames: u32 = 0;
                 let mut flags: u32 = 0;
                 let mut position: u64 = 0;
+                let mut qpc: u64 = 0;
                 let got = unsafe {
                     capture.GetBuffer(
                         &mut data,
                         &mut frames,
                         &mut flags,
                         Some(&mut position),
-                        None,
+                        Some(&mut qpc),
                     )
                 };
+                let _ = qpc;
                 if let Err(e) = got {
                     loop_result = Err(describe_error("GetBuffer", e));
                     break;
@@ -2441,6 +2466,7 @@ mod win {
                         write_writer_packet(state, shared, format, bytes, frames, gain_linear);
                     }
                 }
+                correct_drift(state, shared, format);
                 if let Err(e) = unsafe { capture.ReleaseBuffer(frames) } {
                     loop_result = Err(describe_error("ReleaseBuffer", e));
                     break;
@@ -2487,6 +2513,31 @@ mod win {
             && a.block_align == b.block_align
     }
 
+    /// Deriva de relógio do aparelho contra o relógio de
+    /// parede: o Tank-G adiantava e atrasava na faixa
+    /// isolada em gravação longa. Compara quadros escritos
+    /// com o tempo desde a abertura do WAV e corrige no
+    /// máximo 1 ms por pacote, silêncio inserido quando
+    /// atrasa e quadros pulados quando adianta, sem mudar
+    /// o tom de forma perceptível e sem tocar na mistura
+    /// além da mesma faixa corrigida.
+    fn correct_drift(state: &mut RecordingState, shared: &Arc<Shared>, format: &FormatInfo) {
+        let (Some(started), Some(writer_format)) = (state.writer_started, state.writer_format.clone()) else { return };
+        if started.elapsed() < Duration::from_secs(5) { return; }
+        let Some(writer) = state.writer.as_ref() else { return };
+        let written = writer.data_bytes / writer_format.block_align.max(1) as u64;
+        let expected = (started.elapsed().as_secs_f64() * writer_format.sample_rate as f64) as u64;
+        let diff = expected as i64 - written as i64;
+        let threshold = (writer_format.sample_rate / 50) as i64;
+        let step = (writer_format.sample_rate / 1000).max(1) as u64;
+        if diff > threshold {
+            let insert = (diff as u64).min(step) as u32;
+            write_writer_silence(state, shared, format, insert);
+        } else if diff < -threshold {
+            state.drift_drop_frames = state.drift_drop_frames.saturating_add(step);
+        }
+    }
+
     fn write_writer_silence(
         state: &mut RecordingState,
         shared: &Arc<Shared>,
@@ -2528,6 +2579,17 @@ mod win {
         };
         if state.writer.is_none() {
             return;
+        }
+        // Quadros pulados pela correção de deriva, no máximo
+        // o pacote inteiro.
+        let mut bytes = bytes;
+        let mut frames = frames;
+        if state.drift_drop_frames > 0 {
+            let drop = state.drift_drop_frames.min(frames as u64) as usize;
+            state.drift_drop_frames -= drop as u64;
+            bytes = &bytes[drop * format.block_align as usize..];
+            frames -= drop as u32;
+            if frames == 0 { return; }
         }
         let result = if same_writer_format(format, &writer_format) {
             let scaled;

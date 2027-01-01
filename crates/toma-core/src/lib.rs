@@ -496,7 +496,7 @@ pub fn validate_file_stem(name: &str) -> Result<String, &'static str> {
 // ---------- Atualização pelo GitHub ----------
 
 /// Versão atual do Toma, igual em Cargo, manifestos e tela.
-pub const VERSION: &str = "1.5.4";
+pub const VERSION: &str = "1.5.6";
 
 /// Compara versões no formato x.y.z, com ou sem v na frente.
 /// Devolve None se alguma não tiver números legíveis.

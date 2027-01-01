@@ -322,6 +322,7 @@ pub const ENTRIES: &[(&str, &str, &str)] = &[
     ("Nenhum codificador por hardware respondeu neste computador. A gravação usa x264 ou x265 por programa.", "No hardware encoder responded on this computer. Recording uses software x264 or x265.", "Ningún codificador por hardware respondió en esta computadora. La grabación usa x264 o x265 por programa."),
     ("Câmera direta · Wi-Fi · rede local", "Direct camera · Wi-Fi · local network", "Cámara directa · Wi-Fi · red local"),
     ("Rede fraca, taxa reduzida para manter a imagem", "Weak network, rate lowered to keep the image", "Red débil, tasa reducida para mantener la imagen"),
+    ("Imagem travada, recuperando automaticamente sem parar a gravação", "Frozen image, recovering automatically without stopping the recording", "Imagen congelada, recuperando automáticamente sin detener la grabación"),
     ("quadros recebidos", "frames received", "cuadros recibidos"),
     ("descartados", "dropped", "descartados"),
     ("erros de decodificação", "decode errors", "errores de decodificación"),

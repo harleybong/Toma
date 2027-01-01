@@ -14,7 +14,8 @@
 //! Uso: toma-cam-sender <ip> <porta> <código> [segundos]
 //!      [throttle_kbps] [--codec hevc|h264|jpeg]
 //!      [--codec-fallback=hevc] [--jpeg] [--rotation=90]
-//!      [--jitter-ms=55]
+//!      [--jitter-ms=55] [--capture-jump-ms=500]
+//!      [--capture-jump-at=8]
 //! Exemplo sem limite, sobe a 8 Mbps:
 //!   toma-cam-sender 127.0.0.1 47821 234567 20 0
 //! Exemplo H.265:
@@ -30,7 +31,15 @@
 //! igual ao Wi-Fi que não acompanha: o receptor mede o fps
 //! entregue cair e pede RATE menor, e o emissor reinicia o
 //! codificador no bitrate novo, como o celular ajustaria o
-//! dele. STOP e START do receptor são obedecidos: STOP
+//! dele. KEYFRAME do receptor, recuperação de imagem
+//! travada, reinicia o codificador e o próximo quadro é
+//! keyframe com configuração, como o pedido de quadro de
+//! sincronização no celular. Com --capture-jump-ms o
+//! carimbo de captura salta para a frente no segundo
+//! --capture-jump-at, deriva de relógio simulada para
+//! provar que a publicação reancora sem congelar nem
+//! descartar em massa. STOP e START do receptor são
+//! obedecidos: STOP
 //! responde o controle IDLE e para de mandar vídeo, START
 //! responde o controle HELLO e volta.
 
@@ -56,6 +65,8 @@ fn main() {
     let mut codec_fallback = false;
     let mut rotation: u16 = 0;
     let mut jitter_ms: u64 = 0;
+    let mut capture_jump_ms: u64 = 0;
+    let mut capture_jump_at: u64 = 8;
     let mut args: Vec<String> = Vec::new();
     let mut iter = raw_args.into_iter().peekable();
     if let Some(program) = iter.next() {
@@ -93,6 +104,18 @@ fn main() {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0);
             }
+            _ if arg.starts_with("--capture-jump-ms=") => {
+                capture_jump_ms = arg
+                    .strip_prefix("--capture-jump-ms=")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+            }
+            _ if arg.starts_with("--capture-jump-at=") => {
+                capture_jump_at = arg
+                    .strip_prefix("--capture-jump-at=")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(8);
+            }
             _ if arg.starts_with("--rotation=") => {
                 rotation = arg
                     .strip_prefix("--rotation=")
@@ -109,7 +132,7 @@ fn main() {
     let jpeg = codec == DirectCodec::Mjpeg;
     if args.len() < 4 {
         eprintln!(
-            "uso: toma-cam-sender <ip> <porta> <código> [segundos] [throttle_kbps] [--codec hevc|h264|jpeg] [--codec-fallback=hevc] [--rotation=90] [--jitter-ms=55]"
+            "uso: toma-cam-sender <ip> <porta> <código> [segundos] [throttle_kbps] [--codec hevc|h264|jpeg] [--codec-fallback=hevc] [--rotation=90] [--jitter-ms=55] [--capture-jump-ms=500] [--capture-jump-at=8]"
         );
         std::process::exit(2);
     }
@@ -152,6 +175,7 @@ fn main() {
     let level = Arc::new(AtomicUsize::new(1));
     let stopped = Arc::new(AtomicBool::new(false));
     let start_requested = Arc::new(AtomicBool::new(false));
+    let keyframe_requested = Arc::new(AtomicBool::new(false));
     {
         let mut reader = BufReader::new(stream.try_clone().expect("clonar a conexão"));
         let mut reply = String::new();
@@ -171,6 +195,7 @@ fn main() {
         let level = Arc::clone(&level);
         let stopped = Arc::clone(&stopped);
         let start_requested = Arc::clone(&start_requested);
+        let keyframe_requested = Arc::clone(&keyframe_requested);
         let max_level = if jpeg {
             RATE_LEVELS.len() - 1
         } else {
@@ -188,6 +213,10 @@ fn main() {
                     "START" => {
                         start_requested.store(true, Ordering::SeqCst);
                         println!("receptor mandou START");
+                    }
+                    "KEYFRAME" => {
+                        keyframe_requested.store(true, Ordering::SeqCst);
+                        println!("receptor mandou KEYFRAME, recuperação de imagem travada");
                     }
                     other => {
                         if let Some(n) = other
@@ -217,6 +246,10 @@ fn main() {
         stream,
         throttle_kbps,
         jitter_ms,
+        capture_jump_ms,
+        capture_jump_at,
+        capture_jump_done: false,
+        capture_offset_us: 0,
         jitter_state: 0x2545_f491,
         capture_frames: 0,
         started: Instant::now(),
@@ -244,6 +277,7 @@ fn main() {
             &level,
             &stopped,
             &start_requested,
+            &keyframe_requested,
             display_w,
             display_h,
             rotation,
@@ -264,6 +298,10 @@ struct Sender {
     stream: TcpStream,
     throttle_kbps: u64,
     jitter_ms: u64,
+    capture_jump_ms: u64,
+    capture_jump_at: u64,
+    capture_jump_done: bool,
+    capture_offset_us: u64,
     jitter_state: u64,
     capture_frames: u64,
     started: Instant,
@@ -287,10 +325,21 @@ impl Sender {
             && !(flags & FLAG_CONFIG != 0 && flags & FLAG_KEYFRAME == 0);
         if is_frame {
             self.capture_frames += 1;
+            if self.capture_jump_ms > 0
+                && !self.capture_jump_done
+                && self.started.elapsed() >= Duration::from_secs(self.capture_jump_at)
+            {
+                self.capture_jump_done = true;
+                self.capture_offset_us += self.capture_jump_ms * 1000;
+                println!(
+                    "carimbo de captura saltou {} ms para a frente",
+                    self.capture_jump_ms
+                );
+            }
         }
         let header = encode_header(DirectFrameHeader {
             seq: self.seq,
-            timestamp_us: self.capture_frames * 33_333,
+            timestamp_us: self.capture_frames * 33_333 + self.capture_offset_us,
             len: payload.len() as u32,
             flags,
         });
@@ -427,6 +476,7 @@ impl Sender {
         level: &AtomicUsize,
         stopped: &AtomicBool,
         start_requested: &AtomicBool,
+        keyframe_requested: &AtomicBool,
         display_w: u32,
         display_h: u32,
         rotation: u16,
@@ -460,6 +510,21 @@ impl Sender {
                 current_level = level.load(Ordering::Relaxed);
                 encoder = spawn_encoder(&ffmpeg, codec, VIDEO_RATE_KBPS[current_level]);
                 splitter = AnnexBAuSplitter::with_codec(codec);
+            }
+            // KEYFRAME da recuperação reinicia o codificador:
+            // o próximo quadro é keyframe com configuração,
+            // como o quadro de sincronização do celular.
+            if keyframe_requested.swap(false, Ordering::SeqCst) {
+                let _ = encoder.kill();
+                let _ = encoder.wait();
+                current_level = level.load(Ordering::Relaxed);
+                encoder = spawn_encoder(&ffmpeg, codec, VIDEO_RATE_KBPS[current_level]);
+                splitter = AnnexBAuSplitter::with_codec(codec);
+                println!(
+                    "codificador {} reiniciado por KEYFRAME a {} kbps",
+                    codec.label(),
+                    VIDEO_RATE_KBPS[current_level]
+                );
             }
             // RATE novo reinicia o codificador no bitrate
             // pedido e descarta o backlog do antigo, como o

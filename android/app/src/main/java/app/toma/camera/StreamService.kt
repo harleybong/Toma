@@ -59,7 +59,10 @@ import java.util.concurrent.atomic.AtomicLong
  * O receptor comanda o bitrate com linhas RATE no modo
  * adaptativo; no fixo, escolhido no celular, RATE é ignorado
  * e a troca durante a transmissão vai num quadro de controle
- * BITRATE, aplicada na hora sem reconectar. O receptor pode
+ * BITRATE, aplicada na hora sem reconectar. KEYFRAME é a
+ * recuperação de imagem travada do receptor: descarta o
+ * que espera, só manda de novo a partir de um quadro de
+ * sincronização com configuração. O receptor pode
  * parar e religar a câmera com STOP e START na mesma conexão,
  * sem reparear. Trocar lente, formato ou resolução reinicia
  * encoder e sessão e reconecta com o mesmo código.
@@ -1317,6 +1320,20 @@ class StreamService : Service() {
                             Protocol.parseRateLevel(line)?.let { applyRateLevel(it) }
                         line.trim() == "STOP" -> onPcStop()
                         line.trim() == "START" -> onPcStart()
+                        line.trim() == "KEYFRAME" -> {
+                            // Imagem travada no PC: o
+                            // decodificador dele reiniciou e
+                            // descarta tudo até um keyframe
+                            // com configuração. Segura o envio
+                            // até o quadro de sincronização,
+                            // igual ao estouro da fila. PC
+                            // antigo nunca manda esta linha e
+                            // companheiro antigo ignora linha
+                            // desconhecida, os dois lados são
+                            // compatíveis.
+                            needKeyframe = true
+                            requestSyncFrame()
+                        }
                     }
                 }
             } catch (_: Exception) {
