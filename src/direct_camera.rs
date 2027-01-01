@@ -87,6 +87,14 @@ pub enum DirectStatus {
         /// descartados na tela, separados dos perdidos na
         /// rede e dos substituídos antes de decodificar.
         jitter_dropped: u64,
+        /// Imagem travada em recuperação automática:
+        /// decodificador reiniciado, KEYFRAME pedido ao
+        /// celular e taxa baixada, sem derrubar a sessão
+        /// nem a gravação. A tela avisa enquanto durar;
+        /// some quando quadro novo volta a publicar.
+        recovering: bool,
+        /// Recuperações executadas na sessão.
+        recoveries: u64,
     },
     /// Câmera desligada pelo PC com stop_stream: o celular
     /// liberou a câmera, respondeu IDLE e a sessão segue
@@ -405,10 +413,31 @@ impl RateCtl {
             RateCtl::Video(rate) => rate.bitrate_kbps(),
         }
     }
-    fn observe_window(&mut self, frames: u32, window_ms: u32) -> Option<usize> {
+    /// Janela com o descarte de publicação dela: descarte
+    /// alto força a descida e nunca conta como janela boa,
+    /// regra do núcleo.
+    fn observe_window_with_drops(
+        &mut self,
+        frames: u32,
+        window_ms: u32,
+        publication_dropped: u32,
+    ) -> Option<usize> {
         match self {
-            RateCtl::Jpeg(rate) => rate.observe_window(frames, window_ms),
-            RateCtl::Video(rate) => rate.observe_window(frames, window_ms),
+            RateCtl::Jpeg(rate) => {
+                rate.observe_window_with_drops(frames, window_ms, publication_dropped)
+            }
+            RateCtl::Video(rate) => {
+                rate.observe_window_with_drops(frames, window_ms, publication_dropped)
+            }
+        }
+    }
+    /// Desce um nível na hora, recuperação de imagem
+    /// travada. No bitrate fixo devolve None: a escolha é
+    /// da pessoa no celular e nenhum RATE sai.
+    fn force_down(&mut self) -> Option<usize> {
+        match self {
+            RateCtl::Jpeg(rate) => rate.force_down(),
+            RateCtl::Video(rate) => rate.force_down(),
         }
     }
 }
@@ -424,12 +453,20 @@ struct DecodeShared {
     /// Carimbos de captura das access units a caminho do
     /// ffmpeg, na ordem: a saída passthrough é um quadro
     /// por access unit, então o carimbo que entra é o do
-    /// quadro que sai. Configuração sozinha não entra.
-    capture_ts: Mutex<std::collections::VecDeque<i64>>,
+    /// quadro que sai. Configuração sozinha não entra. A
+    /// geração separa o decodificador atual do anterior
+    /// num reinício: a thread de saída velha não rouba
+    /// carimbo do novo.
+    capture_ts: Mutex<std::collections::VecDeque<(u64, i64)>>,
+    capture_gen: AtomicU64,
     /// Milissegundos desde o começo da sessão, u64::MAX
     /// enquanto nenhum quadro foi publicado.
     last_decoded_ms: AtomicU64,
     session_start: Instant,
+    /// Recuperação de imagem travada em andamento, para o
+    /// aviso visível na tela mesmo gravando.
+    recovering: AtomicBool,
+    recoveries: AtomicU64,
 }
 
 impl DecodeShared {
@@ -440,8 +477,11 @@ impl DecodeShared {
             decode_errors: AtomicU64::new(0),
             jitter_dropped: AtomicU64::new(0),
             capture_ts: Mutex::new(std::collections::VecDeque::new()),
+            capture_gen: AtomicU64::new(0),
             last_decoded_ms: AtomicU64::new(u64::MAX),
             session_start: Instant::now(),
+            recovering: AtomicBool::new(false),
+            recoveries: AtomicU64::new(0),
         }
     }
     fn published(&self, width: u32, height: u32) {
@@ -456,14 +496,47 @@ impl DecodeShared {
     }
     fn push_capture(&self, capture_us: i64) {
         if let Ok(mut queue) = self.capture_ts.lock() {
-            queue.push_back(capture_us);
-            while queue.len() > 64 {
-                queue.pop_front();
+            // Teto alto, cerca de 8 s a 30 fps: estourar é
+            // decodificador muito atrás, e o descarte antigo
+            // do carimbo mais velho desalinhava todos os
+            // seguintes em silêncio, due no futuro e imagem
+            // congelada. Estourou, limpa tudo: os próximos
+            // quadros saem sem carimbo, ritmo pelo intervalo
+            // na publicação, até a fila realinhar.
+            if queue.len() >= 256 {
+                queue.clear();
             }
+            let gen = self.capture_gen.load(Ordering::Relaxed);
+            queue.push_back((gen, capture_us));
         }
     }
-    fn pop_capture(&self) -> Option<i64> {
-        self.capture_ts.lock().ok()?.pop_front()
+    /// Carimbo do próximo quadro do decodificador desta
+    /// geração. Frente da fila de outra geração não é
+    /// roubada: devolve None e o quadro sai sem carimbo.
+    fn pop_capture(&self, gen: u64) -> Option<i64> {
+        let mut queue = self.capture_ts.lock().ok()?;
+        match queue.front() {
+            Some((front_gen, _)) if *front_gen == gen => {
+                queue.pop_front().map(|(_, capture_us)| capture_us)
+            }
+            _ => None,
+        }
+    }
+    fn capture_generation(&self) -> u64 {
+        self.capture_gen.load(Ordering::Relaxed)
+    }
+    /// Reinício do decodificador: carimbos do anterior não
+    /// valem para o novo, limpa tudo e gira a geração.
+    /// Sem girar, para a recuperação contida pela trava
+    /// anti-loop: o decodificador continua o mesmo e a
+    /// thread de saída dele segue dona dos carimbos novos.
+    fn clear_capture(&self, new_generation: bool) {
+        if new_generation {
+            self.capture_gen.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Ok(mut queue) = self.capture_ts.lock() {
+            queue.clear();
+        }
     }
     fn frame_age_ms(&self) -> Option<u64> {
         let last = self.last_decoded_ms.load(Ordering::Relaxed);
@@ -484,8 +557,14 @@ enum SendOutcome {
     Sent,
     /// JPEG atrasado substituído pelo mais novo na fila de um.
     ReplacedStale,
-    /// Decodificador morreu, a sessão não tem para onde ir.
+    /// Decodificador morreu. A sessão não cai por isso:
+    /// reinicia o decodificador e pede keyframe ao celular.
     Dead,
+    /// Fila do decodificador cheia pelo prazo inteiro: ele
+    /// parou de consumir, cadeia de bloqueio. Quem chama
+    /// reinicia decodificador e publicação, pede keyframe
+    /// e baixa a taxa, sem travar o receptor.
+    Timeout,
 }
 
 /// Decodificador da sessão. JPEG é thread com fila de um
@@ -516,6 +595,7 @@ struct DecodedFrame {
 struct PlayoutHandle {
     tx: Option<SyncSender<DecodedFrame>>,
     join: Option<JoinHandle<()>>,
+    discard_on_close: Arc<AtomicBool>,
 }
 
 impl PlayoutHandle {
@@ -532,6 +612,18 @@ impl PlayoutHandle {
             let _ = join.join();
         }
     }
+
+    /// Encerra descartando o guardado, sem publicar quadro
+    /// velho: reinício por imagem travada já tem publicação
+    /// nova e o quadro do playout velho só mascararia a
+    /// idade do quadro para a vigia.
+    fn shutdown_discard(mut self) {
+        self.discard_on_close.store(true, Ordering::SeqCst);
+        drop(self.tx.take());
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
 }
 
 fn spawn_playout(
@@ -540,6 +632,8 @@ fn spawn_playout(
     fps_milli: u32,
 ) -> PlayoutHandle {
     let (tx, rx) = sync_channel::<DecodedFrame>(8);
+    let discard_on_close = Arc::new(AtomicBool::new(false));
+    let thread_discard = Arc::clone(&discard_on_close);
     let join = std::thread::Builder::new()
         .name("toma-jitter".to_string())
         .spawn(move || {
@@ -595,6 +689,10 @@ fn spawn_playout(
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        if thread_discard.load(Ordering::SeqCst) {
+                            report_dropped(&playout, &shared);
+                            return;
+                        }
                         if let Some(seq) = playout.flush_newest() {
                             if let Some(frame) = pending.remove(&seq) {
                                 slot.publish(frame.width, frame.height, frame.pixels);
@@ -618,6 +716,7 @@ fn spawn_playout(
     PlayoutHandle {
         tx: Some(tx),
         join: Some(join),
+        discard_on_close,
     }
 }
 
@@ -662,6 +761,48 @@ impl DecoderHandle {
                 },
                 None => SendOutcome::Dead,
             },
+        }
+    }
+
+    /// Envio com prazo curto para o decodificador de
+    /// vídeo: fila cheia pelo prazo inteiro é Timeout, não
+    /// bloqueio indefinido do receptor. Com o receptor
+    /// travado em send, janela de taxa, PING e status
+    /// paravam juntos e o bitrate ficava no topo com a
+    /// imagem congelada. JPEG nunca bloqueia, fila de um
+    /// com substituição, e devolve na hora.
+    fn send_timeout(
+        &self,
+        payload: Vec<u8>,
+        capture_us: Option<i64>,
+        timeout: Duration,
+    ) -> SendOutcome {
+        match self {
+            DecoderHandle::Jpeg { .. } => self.send(payload, capture_us),
+            DecoderHandle::Video { tx, dead, .. } => {
+                let Some(tx) = tx else {
+                    return SendOutcome::Dead;
+                };
+                use std::sync::mpsc::TrySendError;
+                let deadline = Instant::now() + timeout;
+                let mut payload = payload;
+                loop {
+                    match tx.try_send(payload) {
+                        Ok(()) => return SendOutcome::Sent,
+                        Err(TrySendError::Disconnected(_)) => return SendOutcome::Dead,
+                        Err(TrySendError::Full(returned)) => {
+                            payload = returned;
+                            if dead.load(Ordering::SeqCst) {
+                                return SendOutcome::Dead;
+                            }
+                            if Instant::now() >= deadline {
+                                return SendOutcome::Timeout;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -732,6 +873,32 @@ impl DecoderHandle {
     }
 }
 
+/// Entrega quadro decodificado à publicação sem nunca
+/// bloquear quem decodifica. Fila cheia descarta o quadro
+/// decodificado e conta em jitter_dropped: descartar
+/// depois de decodificar é seguro, não quebra cadeia
+/// nenhuma, e é o que quebra a cadeia de bloqueio em que
+/// a publicação segurava a thread de saída do ffmpeg, o
+/// pipe enchia, o ffmpeg parava de ler a entrada e o
+/// receptor inteiro travava com a imagem congelada.
+/// Devolve false só quando a publicação acabou, sessão
+/// encerrando, e quem chama pode parar de ler.
+fn publish_try(
+    playout: &SyncSender<DecodedFrame>,
+    shared: &DecodeShared,
+    frame: DecodedFrame,
+) -> bool {
+    use std::sync::mpsc::TrySendError;
+    match playout.try_send(frame) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) => {
+            shared.jitter_dropped.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        Err(TrySendError::Disconnected(_)) => false,
+    }
+}
+
 fn spawn_jpeg_decoder(
     playout: SyncSender<DecodedFrame>,
     shared: Arc<DecodeShared>,
@@ -762,12 +929,18 @@ fn spawn_jpeg_decoder(
             let (payload, capture_us) = payload;
             match decode_jpeg_bgra(&payload) {
                 Some((w, h, bgra)) => {
-                    let _ = playout.send(DecodedFrame {
-                        width: w,
-                        height: h,
-                        pixels: bgra,
-                        capture_us: Some(capture_us),
-                    });
+                    if !publish_try(
+                        &playout,
+                        &shared,
+                        DecodedFrame {
+                            width: w,
+                            height: h,
+                            pixels: bgra,
+                            capture_us: Some(capture_us),
+                        },
+                    ) {
+                        return;
+                    }
                 }
                 None => {
                     shared.decode_errors.fetch_add(1, Ordering::Relaxed);
@@ -867,7 +1040,10 @@ fn spawn_video_decoder(
     let stderr = child.stderr.take().expect("erro do ffmpeg");
     let dead = Arc::new(AtomicBool::new(false));
 
-    let (tx, rx) = sync_channel::<Vec<u8>>(4);
+    // Fila de 8 access units, cerca de 266 ms a 30 fps:
+    // absorve a rajada pós-engasgo da rede sem declarar
+    // bloqueio, e o prazo de envio declara o resto.
+    let (tx, rx) = sync_channel::<Vec<u8>>(8);
     let (done_tx, writer_done) = std::sync::mpsc::channel::<()>();
     {
         let dead = Arc::clone(&dead);
@@ -887,6 +1063,7 @@ fn spawn_video_decoder(
     let stdout_join = {
         let dead = Arc::clone(&dead);
         let shared = Arc::clone(&shared);
+        let capture_gen = shared.capture_generation();
         std::thread::spawn(move || {
             let frame_len = width as usize * height as usize * 4;
             let mut buffer = vec![0u8; frame_len];
@@ -902,9 +1079,15 @@ fn spawn_video_decoder(
                             width,
                             height,
                             pixels: buffer.clone(),
-                            capture_us: shared.pop_capture(),
+                            capture_us: shared.pop_capture(capture_gen),
                         };
-                        if playout.send(frame).is_err() {
+                        // Nunca bloqueia no playout: fila
+                        // cheia descarta o decodificado e
+                        // esta thread segue drenando o pipe
+                        // do ffmpeg, que segue lendo a
+                        // entrada. Era o elo que travava a
+                        // cadeia inteira.
+                        if !publish_try(&playout, &shared, frame) {
                             break;
                         }
                     }
@@ -1040,8 +1223,157 @@ fn publish_connected(
             fixed_bitrate_warning: rate.fixed_bitrate_warning(),
             decoded_frames: shared.decoded_frames.load(Ordering::Relaxed),
             jitter_dropped: shared.jitter_dropped.load(Ordering::Relaxed),
+            recovering: shared.recovering.load(Ordering::Relaxed),
+            recoveries: shared.recoveries.load(Ordering::Relaxed),
         },
     );
+}
+
+/// Recuperação de imagem travada dentro da sessão: estado
+/// da trava anti-loop e da espera por keyframe.
+#[derive(Default)]
+struct Recovery {
+    /// Última recuperação executada, para a trava de no
+    /// máximo uma a cada 5 s.
+    last_at: Option<Instant>,
+    /// Descartando access unit até keyframe com config,
+    /// depois de reiniciar o decodificador. JPEG nunca
+    /// espera: cada quadro decodifica sozinho.
+    waiting_keyframe: bool,
+    /// Configuração sozinha já entregue ao decodificador
+    /// novo desde o reinício: o keyframe seguinte vale
+    /// mesmo sem a flag de config nele.
+    config_sent: bool,
+    /// Reinícios seguidos sem nenhum quadro publicado
+    /// depois deles. Três sem voltar encerra a sessão e o
+    /// celular reconecta do zero, em vez de reiniciar para
+    /// sempre com a imagem congelada.
+    restarts_without_frame: u32,
+    frames_at_last_restart: u64,
+}
+
+/// Prazo do envio ao decodificador antes de declarar a
+/// cadeia de bloqueio e recuperar. 750 ms, não 250: na
+/// prova de fluxo o prazo curto estourava na partida do
+/// ffmpeg, primeiro quadro em cerca de meio segundo, e
+/// sob carga de decodificação, e cada recuperação falsa
+/// descartava access unit até o keyframe seguinte. O
+/// prazo continua curto perto da vigia de 2,5 s e o
+/// receptor nunca trava nele além disso.
+const DECODER_SEND_TIMEOUT: Duration = Duration::from_millis(750);
+/// Imagem travada: access unit chegando e nenhum quadro
+/// publicado há mais que isto dispara a recuperação.
+const STUCK_FRAME_AGE: Duration = Duration::from_millis(2500);
+/// Trava anti-loop da recuperação.
+const RECOVERY_MIN_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Recupera a imagem travada sem derrubar a sessão:
+/// reinicia decodificador e publicação, descarta access
+/// unit até keyframe com config, manda a linha KEYFRAME
+/// ao celular, que pede quadro de sincronização ao
+/// codificador, e baixa um nível adaptativo com RATE. No
+/// bitrate fixo nenhum RATE sai. Companheiro antigo ignora
+/// a linha desconhecida e o keyframe periódico dele, a
+/// cada 2 s, destrava do mesmo jeito.
+///
+/// O encerramento do par velho roda em thread separada:
+/// decodificador travado pode levar o prazo de drenagem
+/// para morrer e o receptor segue lendo, com janela de
+/// taxa, PING e status vivos. A geração de carimbos
+/// separa a saída velha da nova.
+///
+/// Devolve Err com o motivo quando a sessão tem que cair:
+/// celular fechou ao receber a linha, decodificador novo
+/// não abriu, ou três reinícios sem publicar quadro.
+#[allow(clippy::too_many_arguments)]
+fn recover_decoder(
+    reason: &str,
+    recovery: &mut Recovery,
+    decoder: &mut Option<DecoderHandle>,
+    playout: &mut Option<PlayoutHandle>,
+    hello: &DirectHello,
+    ffmpeg: Option<&PathBuf>,
+    slot: &Arc<FrameSlot>,
+    shared: &Arc<DecodeShared>,
+    rate: &mut RateCtl,
+    shared_writer: &SharedWriter,
+) -> Result<(), String> {
+    recovery.waiting_keyframe = hello.codec.is_video_codec();
+    recovery.config_sent = false;
+    // Aviso visível desde a detecção, inclusive quando a
+    // trava anti-loop segura o reinício: imagem travada
+    // nunca é silenciosa, nem gravando.
+    shared.recovering.store(true, Ordering::Relaxed);
+    if let Some(last) = recovery.last_at {
+        if last.elapsed() < RECOVERY_MIN_INTERVAL {
+            // Trava anti-loop: access unit segue descartada
+            // até keyframe e o receptor segue vivo; o
+            // próximo prazo ou janela depois dos 5 s
+            // recupera de verdade. Carimbos da leva
+            // descartada saem para não desalinhar.
+            shared.clear_capture(false);
+            crate::windows::log_janela(&format!(
+                "câmera direta: recuperação contida pela trava anti-loop ({reason})"
+            ));
+            return Ok(());
+        }
+    }
+    let decoded = shared.decoded_frames.load(Ordering::Relaxed);
+    if recovery.last_at.is_some() && decoded == recovery.frames_at_last_restart {
+        recovery.restarts_without_frame += 1;
+    } else {
+        recovery.restarts_without_frame = 0;
+    }
+    if recovery.restarts_without_frame >= 3 {
+        return Err(format!(
+            "decodificador {} não voltou depois de reinícios sem quadro publicado ({reason})",
+            hello.codec.label()
+        ));
+    }
+    recovery.last_at = Some(Instant::now());
+    recovery.frames_at_last_restart = decoded;
+    shared.recoveries.fetch_add(1, Ordering::Relaxed);
+    shared.clear_capture(true);
+    shared.reset_frame_age();
+    let (new_decoder, new_playout) = spawn_decoder_and_playout(
+        hello.codec,
+        ffmpeg,
+        hello.width,
+        hello.height,
+        hello.rotation,
+        hello.fps_milli,
+        slot,
+        shared,
+    )?;
+    if let Some(old_decoder) = decoder.replace(new_decoder) {
+        let old_playout = playout.replace(new_playout);
+        std::thread::spawn(move || {
+            old_decoder.shutdown();
+            if let Some(old_playout) = old_playout {
+                old_playout.shutdown_discard();
+            }
+        });
+    } else {
+        *playout = Some(new_playout);
+    }
+    if !send_line(shared_writer, "KEYFRAME
+") {
+        return Err("celular fechou ao receber KEYFRAME".to_string());
+    }
+    let level = rate.force_down();
+    if let Some(level) = level {
+        if !send_line(shared_writer, &format!("RATE {level}
+")) {
+            return Err("celular fechou ao receber RATE".to_string());
+        }
+    }
+    crate::windows::log_janela(&format!(
+        "câmera direta: recuperação de imagem travada ({reason}); decodificador reiniciado, KEYFRAME pedido, nível {} ({} kbps), reinícios sem quadro {}",
+        rate.level(),
+        rate.bitrate_kbps(),
+        recovery.restarts_without_frame
+    ));
+    Ok(())
 }
 
 /// Uma sessão do celular. Devolve o nome quando pareou,
@@ -1171,6 +1503,15 @@ fn handle_client(
     let mut last_frame_at: Option<Instant> = None;
     let mut active_since = Instant::now();
     let mut last_ping_at = Instant::now();
+    // Access units de vídeo recebidas na janela, incluindo
+    // as descartadas esperando keyframe: é o sinal de que
+    // o celular está mandando para a vigia de imagem
+    // travada, separado dos quadros que contaram entrega.
+    let mut window_aus: u32 = 0;
+    // Descarte de publicação no começo da janela, para a
+    // janela medir o descarte dela e forçar descida.
+    let mut window_jitter_start = shared.jitter_dropped.load(Ordering::Relaxed);
+    let mut recovery = Recovery::default();
     let result = loop {
         if stop.load(Ordering::SeqCst) {
             break Ok((hello.name.clone(), "receptor desligado".to_string()));
@@ -1192,14 +1533,41 @@ fn handle_client(
             let window_ms = window_start.elapsed().as_millis() as u32;
             delivered_fps = window_frames as f64 * 1000.0 / window_ms as f64;
             delivered_mbps = window_bytes as f64 * 8.0 / window_ms as f64 / 1000.0;
-            if let Some(level) = rate.observe_window(window_frames, window_ms) {
+            // A janela conta o descarte de publicação dela:
+            // rajada pós-bloqueio com descarte alto não é
+            // janela boa e força a descida, regra do núcleo.
+            let jitter_now = shared.jitter_dropped.load(Ordering::Relaxed);
+            let publication_dropped =
+                jitter_now.saturating_sub(window_jitter_start).min(u32::MAX as u64) as u32;
+            if let Some(level) =
+                rate.observe_window_with_drops(window_frames, window_ms, publication_dropped)
+            {
                 if !send_line(shared_writer, &format!("RATE {level}\n")) {
                     break Ok((hello.name.clone(), "celular fechou ao receber RATE".to_string()));
                 }
             }
+            let aus_arriving = window_aus > 0;
             window_frames = 0;
             window_bytes = 0;
+            window_aus = 0;
+            window_jitter_start = jitter_now;
             window_start = Instant::now();
+            // Quadro novo publicado depois do reinício é a
+            // imagem de volta: o aviso de recuperação sai.
+            // A bomba de gravação, que duplicava o último
+            // quadro no buraco, volta aos únicos sozinha
+            // quando a sequência do slot anda, sem a
+            // gravação ter parado em nenhum momento.
+            if shared.recovering.load(Ordering::Relaxed)
+                && recovery.last_at.is_some()
+                && shared.decoded_frames.load(Ordering::Relaxed)
+                    > recovery.frames_at_last_restart
+            {
+                shared.recovering.store(false, Ordering::Relaxed);
+                crate::windows::log_janela(
+                    "câmera direta: imagem voltou depois da recuperação, gravação seguiu sem parar",
+                );
+            }
             let no_frame = last_frame_at
                 .map(|t| t.elapsed() > Duration::from_secs(2))
                 .unwrap_or(active_since.elapsed() > Duration::from_secs(2));
@@ -1214,14 +1582,59 @@ fn handle_client(
                 &shared,
                 no_frame,
             );
-            if decoder.as_ref().map(|d| d.dead()).unwrap_or(false) {
-                break Ok((
-                    hello.name.clone(),
+            // Vigia de imagem travada: access unit chegando
+            // e nenhum quadro publicado há mais de 2,5 s, ou
+            // decodificador morto, recupera na sessão em vez
+            // de congelar ou derrubar. A base da idade sem
+            // quadro nenhum é a partida ou a última
+            // recuperação, para o decodificador novo ter o
+            // tempo de abrir antes de ser declarado travado.
+            let decoder_dead = decoder.as_ref().map(|d| d.dead()).unwrap_or(false);
+            let stuck_age_ms = match shared.frame_age_ms() {
+                Some(age) => Some(age),
+                None => {
+                    let basis = recovery.last_at.unwrap_or(active_since);
+                    Some(basis.elapsed().as_millis() as u64)
+                }
+            };
+            let stuck = aus_arriving
+                && stuck_age_ms
+                    .map(|age| age > STUCK_FRAME_AGE.as_millis() as u64)
+                    .unwrap_or(false);
+            if decoder_dead || stuck {
+                let reason = if decoder_dead {
+                    format!("decodificador {} parou", hello.codec.label())
+                } else {
                     format!(
-                        "decodificador {} parou, veja o log do ffmpeg",
-                        hello.codec.label()
-                    ),
-                ));
+                        "imagem travada, access unit chegando e quadro publicado há {} ms",
+                        stuck_age_ms.unwrap_or(0)
+                    )
+                };
+                if let Err(reason) = recover_decoder(
+                    &reason,
+                    &mut recovery,
+                    &mut decoder,
+                    &mut playout,
+                    &hello,
+                    ffmpeg.as_ref(),
+                    slot,
+                    &shared,
+                    &mut rate,
+                    shared_writer,
+                ) {
+                    break Ok((hello.name.clone(), reason));
+                }
+                publish_connected(
+                    status,
+                    &hello,
+                    &rate,
+                    stats,
+                    bytes_received,
+                    delivered_fps,
+                    delivered_mbps,
+                    &shared,
+                    true,
+                );
             }
         }
         // Um read por volta, no destino certo, preservando parcial.
@@ -1280,6 +1693,8 @@ fn handle_client(
                     match parse_control(&payload) {
                         Some(DirectControl::Idle) => {
                             idle = true;
+                            recovery = Recovery::default();
+                            shared.recovering.store(false, Ordering::Relaxed);
                             // Libera o decodificador junto com
                             // a câmera, qualquer codec; a sessão
                             // segue pareada esperando o START.
@@ -1381,6 +1796,11 @@ fn handle_client(
                             // fixo continua fixo sem RATE.
                             rate = RateCtl::new(hello.codec, hello.bitrate_mode);
                             stats.reset_sequence();
+                            recovery = Recovery::default();
+                            shared.recovering.store(false, Ordering::Relaxed);
+                            window_aus = 0;
+                            window_jitter_start =
+                                shared.jitter_dropped.load(Ordering::Relaxed);
                             idle = false;
                             active_since = Instant::now();
                             last_frame_at = None;
@@ -1454,17 +1874,41 @@ fn handle_client(
                 if frame.is_config_only() {
                     // Configuração sozinha, SPS/PPS ou VPS/SPS/PPS: vai ao decodificador,
                     // não contam quadro nem fps entregue.
+                    // Esperando keyframe depois de um reinício,
+                    // ela é bem-vinda no decodificador novo e
+                    // o keyframe seguinte vale mesmo sem a
+                    // flag de config nele.
                     if stats.observe_nonframe(frame.seq) && !idle {
-                        if let Some(decoder) = &decoder {
-                            if matches!(decoder.send(payload.clone(), None), SendOutcome::Dead) {
-                                break Ok((
-                                    hello.name.clone(),
-                                    format!(
-                                        "decodificador {} parou ao receber a configuração",
-                                        hello.codec.label()
-                                    ),
-                                ));
+                        let outcome = decoder
+                            .as_ref()
+                            .map(|d| {
+                                d.send_timeout(payload.clone(), None, DECODER_SEND_TIMEOUT)
+                            });
+                        match outcome {
+                            Some(SendOutcome::Sent) | Some(SendOutcome::ReplacedStale) => {
+                                recovery.config_sent = true;
                             }
+                            Some(SendOutcome::Dead) | Some(SendOutcome::Timeout) => {
+                                let reason = format!(
+                                    "decodificador {} não aceitou a configuração",
+                                    hello.codec.label()
+                                );
+                                if let Err(reason) = recover_decoder(
+                                    &reason,
+                                    &mut recovery,
+                                    &mut decoder,
+                                    &mut playout,
+                                    &hello,
+                                    ffmpeg.as_ref(),
+                                    slot,
+                                    &shared,
+                                    &mut rate,
+                                    shared_writer,
+                                ) {
+                                    break Ok((hello.name.clone(), reason));
+                                }
+                            }
+                            None => {}
                         }
                     }
                     continue;
@@ -1480,24 +1924,69 @@ fn handle_client(
                     stats.stale_dropped += 1;
                     continue;
                 }
+                last_frame_at = Some(Instant::now());
+                window_aus += 1;
+                // Depois de um reinício, access unit sem
+                // keyframe com config é descartada sem entrar
+                // no decodificador novo nem na conta de
+                // entrega: cadeia quebrada não decodifica e
+                // contar como entregue era o que mantinha a
+                // taxa no topo com a imagem travada. O
+                // keyframe pedido pela linha KEYFRAME, ou o
+                // periódico do celular, destrava.
+                if recovery.waiting_keyframe
+                    && !(frame.is_keyframe()
+                        && (frame.flags & toma_core::direct_camera::FLAG_CONFIG != 0
+                            || recovery.config_sent))
+                {
+                    stats.stale_dropped += 1;
+                    continue;
+                }
+                if frame.is_keyframe() {
+                    recovery.waiting_keyframe = false;
+                }
                 window_frames += 1;
                 window_bytes += payload.len() as u64;
-                last_frame_at = Some(Instant::now());
                 if hello.codec.is_video_codec() {
                     shared.push_capture(frame.timestamp_us as i64);
                 }
-                match decoder
-                    .as_ref()
-                    .map(|d| d.send(payload.clone(), Some(frame.timestamp_us as i64)))
-                {
+                // Envio com prazo: fila cheia por 250 ms é a
+                // cadeia de bloqueio, recupera reiniciando
+                // decodificador e publicação em vez de travar
+                // o receptor inteiro neste send.
+                match decoder.as_ref().map(|d| {
+                    d.send_timeout(
+                        payload.clone(),
+                        Some(frame.timestamp_us as i64),
+                        DECODER_SEND_TIMEOUT,
+                    )
+                }) {
                     Some(SendOutcome::ReplacedStale) => stats.stale_dropped += 1,
-                    Some(SendOutcome::Dead) | None => {
-                        break Ok((
-                            hello.name.clone(),
-                            "decodificador parou no meio da sessão".to_string(),
-                        ));
-                    }
                     Some(SendOutcome::Sent) => {}
+                    Some(SendOutcome::Dead) | Some(SendOutcome::Timeout) | None => {
+                        // A access unit não entrou: não conta
+                        // como entregue na janela.
+                        window_frames -= 1;
+                        window_bytes -= payload.len() as u64;
+                        let reason = format!(
+                            "decodificador {} não aceitou access unit no prazo",
+                            hello.codec.label()
+                        );
+                        if let Err(reason) = recover_decoder(
+                            &reason,
+                            &mut recovery,
+                            &mut decoder,
+                            &mut playout,
+                            &hello,
+                            ffmpeg.as_ref(),
+                            slot,
+                            &shared,
+                            &mut rate,
+                            shared_writer,
+                        ) {
+                            break Ok((hello.name.clone(), reason));
+                        }
+                    }
                 }
                 // Status publica na janela de 1 s, não a cada quadro.
             }
@@ -1695,8 +2184,15 @@ mod tests {
             .read_line(&mut reply)
             .unwrap();
         assert!(reply.starts_with("OK TOMA-CAM/1 RATE "));
-        for seq in 1..=12u64 {
-            let payload = jpeg_frame(320, 180, (seq * 20) as u8);
+        // Rajada sem pausa e quadro pequeno, decodifica
+        // rápido: a chegada fica muito à frente do carimbo
+        // espaçado e a fila de publicação tem que descartar
+        // o velho contando, nunca acumular atraso. Com a
+        // publicação sem bloqueio o descarte pode vir da
+        // fila cheia do try_send ou do teto do jitter, os
+        // dois contam no mesmo jitter_dropped.
+        for seq in 1..=24u64 {
+            let payload = jpeg_frame(160, 90, (seq * 10) as u8);
             let header = encode_header(DirectFrameHeader {
                 seq,
                 timestamp_us: seq * 33_333,
@@ -1705,7 +2201,6 @@ mod tests {
             });
             stream.write_all(&header).unwrap();
             stream.write_all(&payload).unwrap();
-            std::thread::sleep(Duration::from_millis(5));
         }
         // Espera a publicação drenar pelo carimbo.
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1720,7 +2215,7 @@ mod tests {
             {
                 jitter_dropped = dropped;
                 decoded_frames = decoded;
-                if decoded + dropped >= 10 {
+                if decoded + dropped >= 16 {
                     break;
                 }
             }
@@ -2124,11 +2619,19 @@ mod tests {
             .set_read_timeout(Some(Duration::from_millis(1600)))
             .unwrap();
         lines.get_ref().set_read_timeout(Some(Duration::from_millis(1600))).unwrap();
-        let mut line = String::new();
-        match lines.read_line(&mut line) {
-            Ok(0) => panic!("conexão fechou em modo fixo"),
-            Ok(_) => panic!("RATE saiu em modo fixo: {line}"),
-            Err(_) => {}
+        // PING de batimento e KEYFRAME de recuperação são
+        // linhas legítimas em modo fixo; RATE é que nunca
+        // pode sair.
+        loop {
+            let mut line = String::new();
+            match lines.read_line(&mut line) {
+                Ok(0) => panic!("conexão fechou em modo fixo"),
+                Ok(_) if line.starts_with("RATE ") => {
+                    panic!("RATE saiu em modo fixo: {line}")
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
         }
         drop(receiver);
     }
@@ -2243,6 +2746,286 @@ mod tests {
         let frame = receiver.frame_slot().latest().expect("quadro H.265 no slot");
         assert_eq!((frame.width, frame.height), (320, 180));
         assert_eq!(frame.pixels[3], 255, "alfa forçado");
+        drop(receiver);
+    }
+
+    #[test]
+    fn publicacao_cheia_descarta_decodificado_sem_bloquear() {
+        // Elo central da cadeia de bloqueio: fila de
+        // publicação cheia descarta o quadro decodificado e
+        // conta, quem decodifica segue drenando o pipe.
+        let shared = DecodeShared::new(320, 180);
+        let (tx, rx) = sync_channel::<DecodedFrame>(1);
+        let frame = |shade: u8| DecodedFrame {
+            width: 2,
+            height: 2,
+            pixels: vec![shade; 16],
+            capture_us: None,
+        };
+        assert!(publish_try(&tx, &shared, frame(1)));
+        assert!(
+            publish_try(&tx, &shared, frame(2)),
+            "fila cheia não bloqueia nem mata quem decodifica"
+        );
+        assert_eq!(shared.jitter_dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(rx.recv().unwrap().pixels[0], 1, "o guardado é o primeiro");
+        drop(rx);
+        assert!(
+            !publish_try(&tx, &shared, frame(3)),
+            "publicação encerrada avisa para parar de ler"
+        );
+    }
+
+    #[test]
+    fn carimbos_estourando_limpam_tudo_sem_desalinhar() {
+        let shared = DecodeShared::new(320, 180);
+        for capture in 0..300i64 {
+            shared.push_capture(capture * 33_333);
+        }
+        // Estourou o teto e limpou tudo: o primeiro carimbo
+        // que sai não é o mais velho deslocado em silêncio,
+        // a fila recomeçou do estouro.
+        let first = shared.pop_capture(0).expect("carimbo depois do estouro");
+        assert!(first >= 256 * 33_333, "primeiro depois da limpeza: {first}");
+        // Geração errada não rouba carimbo do decodificador
+        // novo depois de um reinício.
+        shared.clear_capture(true);
+        shared.push_capture(9_999);
+        assert_eq!(shared.pop_capture(0), None, "geração velha não rouba");
+        assert_eq!(shared.pop_capture(1), Some(9_999));
+    }
+
+    #[test]
+    fn imagem_travada_recupera_com_keyframe_e_taxa_menor() {
+        // Access unit chegando sem quadro publicado: a vigia
+        // reinicia o decodificador, manda KEYFRAME e baixa
+        // a taxa, e o keyframe com config seguinte volta a
+        // publicar na mesma sessão, sem reconectar.
+        let Some(aus) = h264_access_units() else {
+            return;
+        };
+        let receiver =
+            DirectCameraReceiver::start("127.0.0.1:0", "234567").expect("receptor de teste");
+        let mut stream = TcpStream::connect(receiver.local_addr()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut lines = BufReader::new(stream.try_clone().unwrap());
+        stream
+            .write_all(hello_line_v2("234567", 320, 180, 30000, 0, "Galaxy S25+").as_bytes())
+            .unwrap();
+        let mut reply = String::new();
+        lines.read_line(&mut reply).unwrap();
+        assert_eq!(reply, "OK TOMA-CAM/2 RATE 1\n");
+        // Linhas do receptor coletadas em thread separada:
+        // PING, RATE e KEYFRAME chegam enquanto mandamos.
+        let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            loop {
+                let mut line = String::new();
+                match lines.read_line(&mut line) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {
+                        if line_tx.send(line.trim().to_string()).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        let mut seq = 0u64;
+        // Primeiros quadros de verdade, keyframe e
+        // seguintes: imagem publicada e gravando antes de
+        // travar, como no relato dele.
+        for au in aus.iter().take(6) {
+            seq += 1;
+            send_au(&mut stream, seq, au, h264_flags_for_au(au));
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        let decoded_before = match wait_decoded(&receiver, 2) {
+            DirectStatus::Connected { decoded_frames, .. } => decoded_frames,
+            other => panic!("esperava conectado, veio {other:?}"),
+        };
+        assert!(
+            decoded_before >= 2,
+            "imagem publicada antes de travar: {decoded_before}"
+        );
+        assert!(
+            receiver.frame_slot().latest().is_some(),
+            "quadro no slot antes de travar"
+        );
+        // Bomba de gravação simulada, mesma amostragem da
+        // bomba real em main.rs: lê o slot a 30 fps,
+        // sequência nova conta único, repetida conta
+        // duplicado e o último quadro é escrito sempre.
+        // Gravando, o travamento não pode parar a escrita
+        // nem derrubar o arquivo; a recuperação acontece
+        // por baixo e os únicos voltam quando a imagem
+        // volta.
+        let pump_written = Arc::new(AtomicU64::new(0));
+        let pump_unique = Arc::new(AtomicU64::new(0));
+        let pump_duplicated = Arc::new(AtomicU64::new(0));
+        let pump_stop = Arc::new(AtomicBool::new(false));
+        let pump_join = {
+            let slot = receiver.frame_slot();
+            let written = Arc::clone(&pump_written);
+            let unique = Arc::clone(&pump_unique);
+            let duplicated = Arc::clone(&pump_duplicated);
+            let stop = Arc::clone(&pump_stop);
+            std::thread::spawn(move || {
+                let mut last_seq = 0u64;
+                let mut have_frame = false;
+                while !stop.load(Ordering::SeqCst) {
+                    if let Some(frame) = slot.latest() {
+                        have_frame = true;
+                        if frame.seq != last_seq {
+                            last_seq = frame.seq;
+                            unique.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            duplicated.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    if have_frame {
+                        written.fetch_add(1, Ordering::Relaxed);
+                    }
+                    std::thread::sleep(Duration::from_millis(33));
+                }
+            })
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        let pump_at_stuck = (
+            pump_written.load(Ordering::Relaxed),
+            pump_unique.load(Ordering::Relaxed),
+            pump_duplicated.load(Ordering::Relaxed),
+        );
+        // Lixo com cara de slice: chega a 30 fps, nunca
+        // publica. A imagem trava com AU chegando, igual ao
+        // defeito, e a vigia tem que recuperar sozinha.
+        let junk = {
+            let mut junk = vec![0u8, 0, 0, 1, 0x41];
+            junk.extend(std::iter::repeat(0x88).take(200));
+            junk
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_keyframe = false;
+        let mut saw_rate_down = false;
+        while Instant::now() < deadline && !saw_keyframe {
+            seq += 1;
+            send_au(&mut stream, seq, &junk, 0);
+            while let Ok(line) = line_rx.try_recv() {
+                if line == "KEYFRAME" {
+                    saw_keyframe = true;
+                }
+                if line.starts_with("RATE ") {
+                    saw_rate_down = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        assert!(saw_keyframe, "vigia mandou KEYFRAME ao celular");
+        // RATE de descida pode chegar logo depois do
+        // KEYFRAME; espera curta por ele.
+        let rate_deadline = Instant::now() + Duration::from_secs(2);
+        while !saw_rate_down && Instant::now() < rate_deadline {
+            if let Ok(line) = line_rx.recv_timeout(Duration::from_millis(200)) {
+                if line.starts_with("RATE ") {
+                    saw_rate_down = true;
+                }
+            }
+        }
+        assert!(saw_rate_down, "recuperação baixou o nível adaptativo");
+        // Gravando durante o travamento: a bomba seguiu
+        // escrevendo, duplicando o último quadro, e o
+        // estado avisa a recuperação em vez de congelar
+        // calado.
+        let pump_at_keyframe = (
+            pump_written.load(Ordering::Relaxed),
+            pump_unique.load(Ordering::Relaxed),
+            pump_duplicated.load(Ordering::Relaxed),
+        );
+        eprintln!(
+            "bomba gravando no travamento: escritos {} -> {}, únicos {} -> {}, duplicados {} -> {}",
+            pump_at_stuck.0,
+            pump_at_keyframe.0,
+            pump_at_stuck.1,
+            pump_at_keyframe.1,
+            pump_at_stuck.2,
+            pump_at_keyframe.2
+        );
+        assert!(
+            pump_at_keyframe.0 > pump_at_stuck.0 + 30,
+            "gravação seguiu escrevendo durante o travamento"
+        );
+        assert!(
+            pump_at_keyframe.2 > pump_at_stuck.2 + 30,
+            "bomba duplicou o último quadro no buraco"
+        );
+        match receiver.status() {
+            DirectStatus::Connected {
+                recovering,
+                recoveries,
+                ..
+            } => {
+                assert!(recovering, "aviso de recuperação visível no estado");
+                assert!(recoveries >= 1, "recuperação contada: {recoveries}");
+            }
+            other => panic!("esperava conectado recuperando, veio {other:?}"),
+        }
+        // Keyframe com config destrava: volta a publicar na
+        // mesma sessão. Access unit sem keyframe antes dele
+        // é descartada esperando, não quebra a cadeia nova.
+        seq += 1;
+        send_au(&mut stream, seq, &junk, 0);
+        for au in &aus {
+            seq += 1;
+            send_au(&mut stream, seq, au, h264_flags_for_au(au));
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        let status = wait_decoded(&receiver, decoded_before + 3);
+        match status {
+            DirectStatus::Connected {
+                decoded_frames,
+                level,
+                ..
+            } => {
+                assert!(
+                    decoded_frames >= decoded_before + 3,
+                    "voltou a publicar depois do KEYFRAME: {decoded_frames}"
+                );
+                assert!(level >= 1, "nível depois da recuperação: {level}");
+            }
+            other => panic!("esperava conectado recuperado, veio {other:?}"),
+        }
+        // Únicos da bomba voltam a subir e o aviso de
+        // recuperação sai quando a imagem volta, tudo na
+        // mesma gravação simulada, sem parar a bomba.
+        let resume_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let unique_now = pump_unique.load(Ordering::Relaxed);
+            let recovering_now = matches!(
+                receiver.status(),
+                DirectStatus::Connected {
+                    recovering: true,
+                    ..
+                }
+            );
+            if unique_now > pump_at_keyframe.1 + 2 && !recovering_now {
+                break;
+            }
+            assert!(
+                Instant::now() < resume_deadline,
+                "únicos não voltaram ou aviso não saiu: únicos {unique_now}, recuperando {recovering_now}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!(
+            "bomba depois da recuperação: escritos {}, únicos {}, duplicados {}",
+            pump_written.load(Ordering::Relaxed),
+            pump_unique.load(Ordering::Relaxed),
+            pump_duplicated.load(Ordering::Relaxed)
+        );
+        pump_stop.store(true, Ordering::SeqCst);
+        let _ = pump_join.join();
         drop(receiver);
     }
 
