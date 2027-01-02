@@ -4,7 +4,7 @@
 
 A video and audio recorder for Windows, written in Rust with a GPUI interface. The name comes from the Portuguese word for a film take: every recording is a take, with video and sound on separate tracks so you can edit later without losing anything.
 
-Current version: **1.5.7**
+Current version: **1.6.0**
 
 ![Toma recording screen](https://github.com/harleybong/toma/releases/latest/download/toma-gravar.png)
 
@@ -22,6 +22,7 @@ Current version: **1.5.7**
 - Asks for the recording name when you stop, if you want, or uses an automatic name with date and time.
 - Only shows devices that are actually connected. Plug one in and it appears without restarting. Unplug it and it disappears from the mixer, the sources panel, and Settings, with its name in the status bar. The Refresh sources button, in the sources panel and the mixer, re-enumerates guitar, voice, output, and camera right away and shows what it found.
 - Tuner in its own tab, chromatic or by tuning: acoustic standard, half step down, whole step down, Drop D, DADGAD, Open G, and electric standard. Target string by tapping it or automatic, deviation in cents against the target string, needle with a green zone, adjustable A4 reference, reading the Tank-G input without touching the tracks, with or without recording.
+- Take studio: countdown and metronome in the monitor only, numbered takes with mark good, markers that become MKV chapters, export MP4 ready to post with silence cut and vertical, guided gain calibration, global shortcut and pedal, framing guides and mirror in the preview only, and verified backup with SHA-256.
 - Free window, with maximize and full screen.
 - Three languages: Portuguese, English, and Spanish, following the system with a manual option in Settings.
 - Its own installer, in the three languages, which asks whether to install for the current user only or for all users of the computer.
@@ -48,10 +49,10 @@ If you use NVIDIA Broadcast, Toma detects its official virtual devices by name a
 
 ## How to download
 
-On this repository's releases page, download version 1.5.7:
+On this repository's releases page, download version 1.6.0:
 
-- `Toma-1.5.7.zip`: the complete package, with the installer, the app, and FFmpeg. Extract the whole zip into a folder and open `Toma-Instalador.exe`.
-- `Toma-1.5.7-instalador.exe`: the installer on its own. It looks for `Toma.exe` and `ffmpeg.exe` next to it, so for most people the complete zip is the right path.
+- `Toma-1.6.0.zip`: the complete package, with the installer, the app, and FFmpeg. Extract the whole zip into a folder and open `Toma-Instalador.exe`.
+- `Toma-1.6.0-instalador.exe`: the installer on its own. It looks for `Toma.exe` and `ffmpeg.exe` next to it, so for most people the complete zip is the right path.
 
 ![Toma installer](https://github.com/harleybong/toma/releases/latest/download/toma-instalador.png)
 

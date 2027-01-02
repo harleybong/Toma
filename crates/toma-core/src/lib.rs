@@ -10,6 +10,7 @@
 /// Taxa nativa do Tank-G. Não trocar por 48 kHz.
 pub mod direct_camera;
 pub mod pitch;
+pub mod studio;
 pub mod tuner;
 pub mod voice;
 pub use pitch::{
@@ -496,7 +497,7 @@ pub fn validate_file_stem(name: &str) -> Result<String, &'static str> {
 // ---------- Atualização pelo GitHub ----------
 
 /// Versão atual do Toma, igual em Cargo, manifestos e tela.
-pub const VERSION: &str = "1.5.7";
+pub const VERSION: &str = "1.6.0";
 
 /// Compara versões no formato x.y.z, com ou sem v na frente.
 /// Devolve None se alguma não tiver números legíveis.
@@ -672,14 +673,38 @@ pub fn fit_bgra_exact(
     target_w: u32,
     target_h: u32,
 ) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut x_map = Vec::new();
+    fit_bgra_exact_into(
+        pixels, width, height, target_w, target_h, &mut out, &mut x_map,
+    );
+    out
+}
+
+/// Mesmo fit reaproveitando os buffers de quem chama: a
+/// bomba de gravação escala a 30 fps e alocar saída e mapa
+/// de colunas a cada quadro era cópia e alocação no caminho
+/// quente. `out` sai sempre com o tamanho exato do tubo e
+/// `x_map` guarda o mapa para o próximo quadro do mesmo
+/// tamanho de fonte.
+pub fn fit_bgra_exact_into(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    target_w: u32,
+    target_h: u32,
+    out: &mut Vec<u8>,
+    x_map: &mut Vec<usize>,
+) {
     let tw = target_w.max(2) & !1;
     let th = target_h.max(2) & !1;
-    let mut out = vec![0u8; tw as usize * th as usize * 4];
+    out.clear();
+    out.resize(tw as usize * th as usize * 4, 0);
     for px in out.chunks_exact_mut(4) {
         px[3] = 255;
     }
     if width == 0 || height == 0 || pixels.len() < width as usize * height as usize * 4 {
-        return out;
+        return;
     }
     if width == tw && height == th {
         let n = out.len();
@@ -687,7 +712,7 @@ pub fn fit_bgra_exact(
         for px in out.chunks_exact_mut(4) {
             px[3] = 255;
         }
-        return out;
+        return;
     }
     let scale = (tw as f64 / width as f64).min(th as f64 / height as f64);
     let sw = ((width as f64 * scale).floor() as u32).clamp(2, tw) & !1;
@@ -697,10 +722,14 @@ pub fn fit_bgra_exact(
     // Mapa de colunas uma vez e linha reutilizada ao ampliar:
     // a bomba de gravação escala na thread que escreve a
     // 30 fps, divisão por pixel derrubava o único gravado
-    // para perto de 24 mesmo com a prévia a 29,9.
-    let x_map: Vec<usize> = (0..sw as usize)
-        .map(|x| x * width as usize / sw as usize)
-        .collect();
+    // para perto de 24 mesmo com a prévia a 29,9. O mapa só
+    // é refeito quando o tamanho escalado muda.
+    let map_stale = x_map.len() != sw as usize
+        || x_map.last().copied() != Some((sw as usize - 1) * width as usize / sw as usize);
+    if map_stale {
+        x_map.clear();
+        x_map.extend((0..sw as usize).map(|x| x * width as usize / sw as usize));
+    }
     let mut last_sy: Option<usize> = None;
     for y in 0..sh as usize {
         let sy = y * height as usize / sh as usize;
@@ -719,7 +748,6 @@ pub fn fit_bgra_exact(
             out[o + 3] = 255;
         }
     }
-    out
 }
 
 /// Retângulo da imagem dentro da área da prévia, na proporção

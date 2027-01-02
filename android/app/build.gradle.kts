@@ -11,8 +11,8 @@ android {
         applicationId = "app.toma.camera"
         minSdk = 26
         targetSdk = 34
-        versionCode = 11
-        versionName = "1.1.6"
+        versionCode = 12
+        versionName = "1.1.7"
     }
 
     // Assinatura estável obrigatória no release: assembleDebug no CI
@@ -56,6 +56,9 @@ android {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
+    // Baseline Profile: compila os caminhos de abertura na
+    // instalação, abertura mais rápida sem mudar funcionamento.
+    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
     implementation("androidx.activity:activity:1.8.0")
     implementation("androidx.lifecycle:lifecycle-runtime:2.6.2")
     val camerax = "1.3.4"

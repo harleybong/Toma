@@ -57,6 +57,12 @@ fn log_path() -> PathBuf {
 }
 
 fn log_line(message: &str) {
+    // Log enxuto: acima de 1 MiB gira para toma.log.1 antes
+    // de anexar, nunca cresce sem limite no disco dele.
+    let path0 = log_path();
+    if std::fs::metadata(&path0).map(|m| m.len()).unwrap_or(0) > 1_048_576 {
+        let _ = std::fs::rename(&path0, path0.with_extension("log.1"));
+    }
     let path = log_path();
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
@@ -70,6 +76,138 @@ fn log_line(message: &str) {
             .unwrap_or(0);
         let _ = writeln!(file, "[{secs}] {message}");
     }
+}
+
+/// Módulos do QR com cache de uma entrada pela carga
+/// exata: o painel de pareamento redesenha a cada tique e
+/// o QR só muda quando o código ou o endereço muda.
+fn qr_modules_cached(payload: &str) -> Vec<bool> {
+    static CACHE: Mutex<Option<(String, Vec<bool>)>> = Mutex::new(None);
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((text, modules)) = &*guard {
+            if text == payload {
+                return modules.clone();
+            }
+        }
+    }
+    let modules: Vec<bool> = qrcode::QrCode::new(payload.as_bytes())
+        .map(|qr| {
+            qr.to_colors()
+                .into_iter()
+                .map(|c| c == qrcode::Color::Dark)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((payload.to_string(), modules.clone()));
+    }
+    modules
+}
+
+/// Identidade do cache de codificadores: computador e
+/// ffmpeg exato (caminho, tamanho e data). Sem ffmpeg, sem
+/// cache e sem teste, igual a antes.
+fn encoder_cache_key() -> Option<String> {
+    let ffmpeg = record::find_ffmpeg()?;
+    let meta = std::fs::metadata(&ffmpeg).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let computer = std::env::var("COMPUTERNAME").unwrap_or_default();
+    Some(format!(
+        "{computer}|{}|{}|{mtime}",
+        ffmpeg.display(),
+        meta.len()
+    ))
+}
+
+fn encoder_cache_path() -> PathBuf {
+    config_path().with_file_name("codificadores-cache.txt")
+}
+
+fn load_encoder_cache(key: &str) -> Option<[Option<bool>; 8]> {
+    let text = std::fs::read_to_string(encoder_cache_path()).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != key {
+        return None;
+    }
+    let values = lines.next()?;
+    let mut out = [None; 8];
+    for (i, part) in values.split(',').enumerate() {
+        if i >= 8 {
+            break;
+        }
+        out[i] = match part {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        };
+    }
+    if out.iter().any(|v| v.is_none()) {
+        return None;
+    }
+    Some(out)
+}
+
+fn save_encoder_cache(key: &str, values: &[Option<bool>; 8]) {
+    let encoded: Vec<&str> = values
+        .iter()
+        .map(|v| match v {
+            Some(true) => "1",
+            Some(false) => "0",
+            None => "?",
+        })
+        .collect();
+    let path = encoder_cache_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, format!("{key}\n{}\n", encoded.join(",")));
+}
+
+/// Marcadores virando capítulos no MKV: remux com cópia de
+/// todas as faixas e metadado ffmetadata, temporário ao lado
+/// e troca só no fim. Falha mantém o arquivo original.
+fn apply_chapters(out: &std::path::Path, ffmetadata: &str) -> Result<(), String> {
+    let ffmpeg = record::find_ffmpeg().ok_or("ffmpeg não encontrado")?;
+    let meta_path = out.with_extension("capitulos.txt");
+    std::fs::write(&meta_path, ffmetadata).map_err(|e| format!("escrever capítulos: {e}"))?;
+    let tmp = out.with_extension("capitulos.mkv");
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.args([
+        "-y",
+        "-i",
+        &out.to_string_lossy(),
+        "-i",
+        &meta_path.to_string_lossy(),
+        "-map",
+        "0",
+        "-map_metadata",
+        "1",
+        "-codec",
+        "copy",
+        &tmp.to_string_lossy(),
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let result = cmd.output().map_err(|e| format!("capítulos: {e}"));
+    let _ = std::fs::remove_file(&meta_path);
+    let output = result?;
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .last()
+            .unwrap_or("ffmpeg recusou os capítulos")
+            .to_string());
+    }
+    std::fs::rename(&tmp, out).map_err(|e| format!("trocar arquivo com capítulos: {e}"))
 }
 
 /// Motivo de saída registrado antes de encerrar, para o log
@@ -158,6 +296,10 @@ struct PreviewShared {
     rec_unique: AtomicU64,
     rec_duplicated: AtomicU64,
     rec_dropped: AtomicU64,
+    /// Guias de enquadramento e espelho, só na prévia:
+    /// 0 sem guias, 1 terços, 2 área segura e centro.
+    guides: AtomicU32,
+    mirror: AtomicBool,
 }
 
 impl PreviewShared {
@@ -183,6 +325,8 @@ impl PreviewShared {
             rec_unique: AtomicU64::new(0),
             rec_duplicated: AtomicU64::new(0),
             rec_dropped: AtomicU64::new(0),
+            guides: AtomicU32::new(0),
+            mirror: AtomicBool::new(false),
         })
     }
     fn fps(milli: &AtomicU32) -> f64 {
@@ -269,8 +413,24 @@ fn preview_loop(shared: Arc<PreviewShared>) {
             blank_since = None;
             shared.dark.store(false, Ordering::Relaxed);
         }
-        let (w, h, pixels) =
+        let (w, h, mut pixels) =
             toma_core::downscale_bgra_preview(&frame.pixels, frame.width, frame.height, 960, 540);
+        // Espelho só na prévia: inverte a cópia reduzida que
+        // vai para a tela. O quadro da câmera e a gravação
+        // nunca passam por aqui.
+        if shared.mirror.load(Ordering::Relaxed) && w > 1 {
+            let row = w as usize * 4;
+            for y in 0..h as usize {
+                let start = y * row;
+                for x in 0..(w as usize / 2) {
+                    let a = start + x * 4;
+                    let b = start + (w as usize - 1 - x) * 4;
+                    for c in 0..4 {
+                        pixels.swap(a + c, b + c);
+                    }
+                }
+            }
+        }
         if let Some(buffer) = image::ImageBuffer::from_raw(w, h, pixels) {
             if let Ok(mut slot_img) = shared.image.lock() {
                 *slot_img = Some(Arc::new(RenderImage::new(smallvec::smallvec![
@@ -450,6 +610,35 @@ fn preview_element(shared: &Arc<PreviewShared>) -> Div {
                                 rgb(0x44403c),
                                 gpui::BorderStyle::default(),
                             ));
+                            // Guias de enquadramento só na
+                            // prévia, sobre o retângulo real da
+                            // imagem: terços ou área segura e
+                            // centro. Nunca entram no arquivo.
+                            let guides = shared_for_paint.guides.load(Ordering::Relaxed);
+                            if guides > 0 {
+                                let line = |lx: f32, ly: f32, lw: f32, lh: f32, window: &mut Window| {
+                                    window.paint_quad(gpui::fill(
+                                        Bounds {
+                                            origin: point(px(x + lx * dw), px(y + ly * dh)),
+                                            size: size(px((lw * dw).max(1.0)), px((lh * dh).max(1.0))),
+                                        },
+                                        gpui::rgba(0xf59e0b88),
+                                    ));
+                                };
+                                if guides == 1 {
+                                    for f in [1.0f32 / 3.0, 2.0 / 3.0] {
+                                        line(f, 0.0, 0.0, 1.0, window);
+                                        line(0.0, f, 1.0, 0.0, window);
+                                    }
+                                } else {
+                                    line(0.05, 0.05, 0.90, 0.0, window);
+                                    line(0.05, 0.95, 0.90, 0.0, window);
+                                    line(0.05, 0.05, 0.0, 0.90, window);
+                                    line(0.95, 0.05, 0.0, 0.90, window);
+                                    line(0.5, 0.42, 0.0, 0.16, window);
+                                    line(0.42, 0.5, 0.16, 0.0, window);
+                                }
+                            }
                         },
                     )
                     .flex_1()
@@ -546,8 +735,16 @@ struct MeterView {
 impl MeterView {
     fn new(source: Arc<Mutex<Option<audio_win::PeakHandle>>>, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| loop {
+            // Medidor sem fonte e já no piso dorme: acordar a
+            // 30 fps para desenhar silêncio é relógio à toa.
+            let idle = this
+                .read_with(cx, |meter, _| {
+                    meter.smoothed_db <= -59.0
+                        && meter.source.lock().map(|s| s.is_none()).unwrap_or(true)
+                })
+                .unwrap_or(false);
             cx.background_executor()
-                .timer(Duration::from_millis(33))
+                .timer(Duration::from_millis(if idle { 250 } else { 33 }))
                 .await;
             if this
                 .update(cx, |meter, cx| {
@@ -885,6 +1082,32 @@ struct Toma {
     capture_notice_message: [Option<String>; 3],
     rec_dir: Option<PathBuf>,
     rec_audio: Vec<record::MuxAudio>,
+    // Rodada 1.6.0: contagem e metrônomo só no retorno,
+    // tomadas numeradas, marcadores que viram capítulos,
+    // guias e espelho só na prévia, atalho global e pedal.
+    countdown_secs: usize,
+    countdown_until: Option<Instant>,
+    countdown_last_click: i64,
+    metronome_on: bool,
+    metronome_bpm: i32,
+    metronome_stop: Arc<AtomicBool>,
+    take_number: u32,
+    last_recording: Option<PathBuf>,
+    markers: Vec<(u64, String)>,
+    rec_started: Option<Instant>,
+    guides: usize,
+    mirror_preview: bool,
+    global_hotkey: String,
+    global_hotkey_on: bool,
+    start_minimized_autostart: bool,
+    export_vertical: bool,
+    export_cut_silence: bool,
+    export_target: Option<String>,
+    export_job: Option<Arc<Mutex<Option<Result<String, String>>>>>,
+    calibration_result: String,
+    backup_status: String,
+    backup_job: Option<Arc<Mutex<Option<Result<String, String>>>>>,
+    backup_after_pick: bool,
     library: Vec<LibraryItem>,
     tick_count: u32,
 }
@@ -1141,6 +1364,15 @@ struct Config {
     tuner_a4: i32,
     tuner_mode: usize,
     tuner_string: i32,
+    countdown_secs: usize,
+    metronome_bpm: i32,
+    guides: usize,
+    mirror_preview: bool,
+    global_hotkey: String,
+    global_hotkey_on: bool,
+    start_minimized_autostart: bool,
+    export_vertical: bool,
+    export_cut_silence: bool,
 }
 
 impl Default for Config {
@@ -1194,6 +1426,15 @@ impl Default for Config {
             tuner_a4: 440,
             tuner_mode: 0,
             tuner_string: -1,
+            countdown_secs: 0,
+            metronome_bpm: 100,
+            guides: 0,
+            mirror_preview: false,
+            global_hotkey: "F8".to_string(),
+            global_hotkey_on: false,
+            start_minimized_autostart: false,
+            export_vertical: true,
+            export_cut_silence: true,
         }
     }
 }
@@ -1288,6 +1529,24 @@ fn parse_config(text: &str) -> Config {
                 "tuner_a4" => cfg.tuner_a4 = value.parse().unwrap_or(440).clamp(415, 466),
                 "tuner_mode" => cfg.tuner_mode = value.parse().unwrap_or(0).min(7),
                 "tuner_string" => cfg.tuner_string = value.parse().unwrap_or(-1).clamp(-1, 5),
+                "countdown_secs" => {
+                    cfg.countdown_secs = match value.parse().unwrap_or(0) {
+                        3 => 3,
+                        5 => 5,
+                        10 => 10,
+                        _ => 0,
+                    }
+                }
+                "metronome_bpm" => cfg.metronome_bpm = value.parse().unwrap_or(100).clamp(30, 240),
+                "guides" => cfg.guides = value.parse().unwrap_or(0).min(2),
+                "mirror_preview" => cfg.mirror_preview = flag,
+                "global_hotkey" if !value.is_empty() => {
+                    cfg.global_hotkey = value.chars().take(24).collect()
+                }
+                "global_hotkey_on" => cfg.global_hotkey_on = flag,
+                "start_minimized_autostart" => cfg.start_minimized_autostart = flag,
+                "export_vertical" => cfg.export_vertical = flag,
+                "export_cut_silence" => cfg.export_cut_silence = flag,
                 "monitor_volume" => {
                     cfg.monitor_volume = toma_core::clamp_monitor_volume(
                         value.parse().unwrap_or(toma_core::MONITOR_DEFAULT_VOLUME),
@@ -1330,7 +1589,7 @@ fn config_to_text(cfg: &Config) -> String {
         (String::new(), String::new())
     };
     format!(
-        "camera={}\nask_name={}\nlang={}\nencoder={}\nencoder_manual={}\nquality={}\nfolder={}\nnaming={}\nshortcut={}\nfullscreen={}\nclose_tray={}\nautostart={}\nbroadcast_voice={}\nraw_voice={}\ndry_tank={}\nloopback={}\nexclusive={}\nmic_exclusive={}\ntank_gain={}\nmic_gain={}\nmonitor_volume={}\nmix_cleanup={}\nvoice_clarity={}\nvoice_clarity_amount={}\nvoice_clarity_model={}\ntank_pitch_semitones={}\ntank_pitch_cents={}\nauto_update={}\nlibrary_clarity_two_pass={}\nsplit_format={}\nsplit_folder={}\nsave_settings={}\ntank_device={}\nvoice_device={}\noutput_device={}\nmonitor_tank={}\nmonitor_voice={}\ntank_muted={}\nvoice_muted={}\nbroadcast_camera={}\ncamera_on_launch={}\ndirect_camera={}\ndirect_keep_pairing={}\ndirect_pairing_code={}\ndirect_pairing_name={}\ntuner_a4={}\ntuner_mode={}\ntuner_string={}\n",
+        "camera={}\nask_name={}\nlang={}\nencoder={}\nencoder_manual={}\nquality={}\nfolder={}\nnaming={}\nshortcut={}\nfullscreen={}\nclose_tray={}\nautostart={}\nbroadcast_voice={}\nraw_voice={}\ndry_tank={}\nloopback={}\nexclusive={}\nmic_exclusive={}\ntank_gain={}\nmic_gain={}\nmonitor_volume={}\nmix_cleanup={}\nvoice_clarity={}\nvoice_clarity_amount={}\nvoice_clarity_model={}\ntank_pitch_semitones={}\ntank_pitch_cents={}\nauto_update={}\nlibrary_clarity_two_pass={}\nsplit_format={}\nsplit_folder={}\nsave_settings={}\ntank_device={}\nvoice_device={}\noutput_device={}\nmonitor_tank={}\nmonitor_voice={}\ntank_muted={}\nvoice_muted={}\nbroadcast_camera={}\ncamera_on_launch={}\ndirect_camera={}\ndirect_keep_pairing={}\ndirect_pairing_code={}\ndirect_pairing_name={}\ntuner_a4={}\ntuner_mode={}\ntuner_string={}\ncountdown_secs={}\nmetronome_bpm={}\nguides={}\nmirror_preview={}\nglobal_hotkey={}\nglobal_hotkey_on={}\nstart_minimized_autostart={}\nexport_vertical={}\nexport_cut_silence={}\n",
         cfg.camera.clone().unwrap_or_default(),
         b(cfg.ask_name),
         cfg.lang,
@@ -1379,6 +1638,15 @@ fn config_to_text(cfg: &Config) -> String {
         cfg.tuner_a4,
         cfg.tuner_mode,
         cfg.tuner_string,
+        cfg.countdown_secs,
+        cfg.metronome_bpm,
+        cfg.guides,
+        b(cfg.mirror_preview),
+        cfg.global_hotkey,
+        b(cfg.global_hotkey_on),
+        b(cfg.start_minimized_autostart),
+        b(cfg.export_vertical),
+        b(cfg.export_cut_silence),
     )
 }
 
@@ -1596,14 +1864,28 @@ impl Toma {
         if let Ok(mut label) = preview_shared.encoder_label.lock() {
             *label = record::ENCODERS[cfg.encoder.min(7)].label.to_string();
         }
+        preview_shared
+            .guides
+            .store(cfg.guides as u32, Ordering::Relaxed);
+        preview_shared
+            .mirror
+            .store(cfg.mirror_preview, Ordering::Relaxed);
         spawn_preview_thread(Arc::clone(&preview_shared));
         {
             let shared = Arc::clone(&preview_shared);
             cx.spawn(async move |this, cx| {
                 let mut seen: u64 = 0;
                 loop {
+                    // Em repouso, fora da aba Gravar ou escondido,
+                    // o vigia da prévia acorda 30 vezes menos:
+                    // quadro novo só importa com a prévia na tela.
+                    let wait = if shared.active.load(Ordering::Relaxed) {
+                        8
+                    } else {
+                        250
+                    };
                     cx.background_executor()
-                        .timer(Duration::from_millis(8))
+                        .timer(Duration::from_millis(wait))
                         .await;
                     let version = shared.version.load(Ordering::Relaxed);
                     if version != seen {
@@ -1644,7 +1926,21 @@ impl Toma {
             None,
             None,
         ]));
-        {
+        // Cache preguiçoso dos codificadores: o teste real de
+        // cada hardware roda uma vez e fica guardado com a
+        // identidade do ffmpeg e do computador. Abertura
+        // seguinte com o mesmo ffmpeg não testa de novo; trocou
+        // o ffmpeg ou o computador, testa e regrava. Se um
+        // codificador em cache falhar ao gravar, a reserva por
+        // programa existente continua protegendo a gravação.
+        let encoder_cache_key = encoder_cache_key();
+        let encoder_cached = encoder_cache_key.as_deref().and_then(load_encoder_cache);
+        if let Some(cached) = encoder_cached {
+            if let Ok(mut guard) = encoder_ok.lock() {
+                *guard = cached;
+            }
+            log_line("codificadores: resultado do teste real veio do cache, sem testar de novo");
+        } else {
             let slot = Arc::clone(&encoder_ok);
             std::thread::Builder::new()
                 .name("toma-codificadores".to_string())
@@ -1672,6 +1968,9 @@ impl Toma {
                             guard[index] = Some(ok);
                         }
                     }
+                    if let (Some(key), Ok(guard)) = (encoder_cache_key.clone(), slot.lock()) {
+                        save_encoder_cache(&key, &guard);
+                    }
                 })
                 .ok();
         }
@@ -1691,6 +1990,7 @@ impl Toma {
                     dirty |= app.guard_poll("poll_monitor", |a| a.poll_monitor());
                     dirty |= app.guard_poll("poll_captures", |a| a.poll_captures());
                     dirty |= app.guard_poll("poll_devices", |a| a.poll_devices());
+                    dirty |= app.guard_poll("poll_studio", |a| a.poll_studio());
                     dirty |= app.guard_poll("poll_folder_pick", |a| a.poll_folder_pick());
                     dirty |= app.guard_poll("poll_library_clarity", |a| a.poll_library_clarity());
                     dirty |= app.guard_poll("poll_split_tracks", |a| a.poll_split_tracks());
@@ -1909,10 +2209,62 @@ impl Toma {
             capture_notice_message: [None, None, None],
             rec_dir: None,
             rec_audio: Vec::new(),
+            countdown_secs: cfg.countdown_secs,
+            countdown_until: None,
+            countdown_last_click: -1,
+            metronome_on: false,
+            metronome_bpm: cfg.metronome_bpm,
+            metronome_stop: Arc::new(AtomicBool::new(true)),
+            take_number: 1,
+            last_recording: None,
+            markers: Vec::new(),
+            rec_started: None,
+            guides: cfg.guides,
+            mirror_preview: cfg.mirror_preview,
+            global_hotkey: cfg.global_hotkey.clone(),
+            global_hotkey_on: cfg.global_hotkey_on,
+            start_minimized_autostart: cfg.start_minimized_autostart,
+            export_vertical: cfg.export_vertical,
+            export_cut_silence: cfg.export_cut_silence,
+            export_target: None,
+            export_job: None,
+            calibration_result: String::new(),
+            backup_status: String::new(),
+            backup_job: None,
+            backup_after_pick: false,
             library: Vec::new(),
             tick_count: 0,
         };
         app.rebuild_tray();
+        // Atualização confirmada: marcador da abertura do
+        // instalador conferido contra a versão que está
+        // rodando agora. Confirmou, avisa; não confirmou,
+        // avisa sem baixar de novo.
+        match update::confirmar_atualizacao_pendente(toma_core::VERSION) {
+            Some(update::ConfirmacaoAtualizacao::Confirmada { versao_alvo }) => {
+                app.status = format!(
+                    "{} {}",
+                    t("Atualização confirmada: você já está na versão"),
+                    versao_alvo
+                );
+                log_line(&format!(
+                    "atualização confirmada na abertura: {versao_alvo}"
+                ));
+            }
+            Some(update::ConfirmacaoAtualizacao::AindaNao { versao_alvo, .. }) => {
+                app.error_banner = Some(
+                    t("A atualização anterior não se confirmou nesta abertura. Confira nos Ajustes e tente de novo.")
+                        .to_string(),
+                );
+                log_line(&format!(
+                    "atualização para {versao_alvo} não se confirmou nesta abertura"
+                ));
+            }
+            None => {}
+        }
+        if app.global_hotkey_on {
+            app.apply_global_hotkey();
+        }
         // Atualização automática ligada confere ao abrir e
         // baixa sozinha em thread própria, com progresso na
         // barra de estado e nos Ajustes. Instalação da Loja
@@ -2029,6 +2381,15 @@ impl Toma {
             tuner_a4: self.tuner_a4,
             tuner_mode: self.tuner_mode,
             tuner_string: self.tuner_string.map(|i| i as i32).unwrap_or(-1),
+            countdown_secs: self.countdown_secs,
+            metronome_bpm: self.metronome_bpm,
+            guides: self.guides,
+            mirror_preview: self.mirror_preview,
+            global_hotkey: self.global_hotkey.clone(),
+            global_hotkey_on: self.global_hotkey_on,
+            start_minimized_autostart: self.start_minimized_autostart,
+            export_vertical: self.export_vertical,
+            export_cut_silence: self.export_cut_silence,
         });
     }
 
@@ -4035,13 +4396,7 @@ impl Toma {
                         match action {
                             0 => this.open_recordings_folder(),
                             1 => window.remove_window(),
-                            2 => {
-                                if this.recorder.state == RecorderState::Recording {
-                                    this.stop_recording();
-                                } else {
-                                    this.start_recording();
-                                }
-                            }
+                            2 => this.request_record(),
                             3 => this.switch_tab(Tab::Library),
                             4 => {
                                 this.switch_tab(Tab::Settings);
@@ -4095,10 +4450,6 @@ impl Toma {
     /// Sem travar a interface: tudo em thread própria.
     fn refresh_sources(&mut self) {
         self.status = format!("{}…", t("Atualizando fontes"));
-        if self.scan_manual {
-            self.refresh_queued = true;
-            return;
-        }
         self.spawn_scan_inner(false, false, false, true);
     }
 
@@ -4109,7 +4460,16 @@ impl Toma {
         force_camera: bool,
         manual_refresh: bool,
     ) {
-        if self.scan_manual {
+        // Fila única: varredura em andamento nunca ganha uma
+        // concorrente trocando o canal de resposta no meio.
+        // Pedido novo coalesce: manual tem prioridade e roda
+        // logo que a atual voltar, comum idem sem duplicar.
+        if self.scan_in_flight {
+            if manual_refresh {
+                self.refresh_queued = true;
+            } else {
+                self.scan_queued = true;
+            }
             return;
         }
         if force_camera {
@@ -4933,7 +5293,7 @@ impl Toma {
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if name.to_lowercase().ends_with(".mkv") {
+                if name.to_lowercase().ends_with(".mkv") || name.to_lowercase().ends_with(".mp4") {
                     let meta = e.metadata().ok();
                     let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
                     let modified = meta
@@ -5346,8 +5706,420 @@ impl Toma {
             }
             format!("toma_{:03}.mkv", maior + 1)
         } else {
-            timestamp_name()
+            // Tomada numerada no nome: sessões de várias
+            // tomadas ficam ordenadas e a boa ganha -boa.
+            let stem = timestamp_name().trim_end_matches(".mkv").to_string();
+            format!("{stem}-tomada-{:02}.mkv", self.take_number.max(1))
         }
+    }
+
+    /// Pedido de gravar vindo do botão, do atalho ou do
+    /// pedal: com contagem ligada, conta em voz de clique só
+    /// no retorno e grava ao zerar. Clique de novo cancela.
+    /// A contagem nunca entra nas faixas: ela acontece antes
+    /// de qualquer captura de gravação abrir.
+    fn request_record(&mut self) {
+        if self.recorder.state == RecorderState::Recording {
+            self.stop_recording();
+            return;
+        }
+        if self.countdown_until.is_some() {
+            self.countdown_until = None;
+            self.status = t("Contagem regressiva").to_string();
+            return;
+        }
+        if self.countdown_secs > 0 {
+            self.countdown_until =
+                Some(Instant::now() + Duration::from_secs(self.countdown_secs as u64));
+            self.countdown_last_click = -1;
+            self.status = format!(
+                "{} {} · {}",
+                t("Gravando em"),
+                self.countdown_secs,
+                t("clique de novo para cancelar a contagem")
+            );
+            return;
+        }
+        self.start_recording();
+    }
+
+    fn set_metronome(&mut self, on: bool) {
+        self.metronome_stop.store(true, Ordering::SeqCst);
+        self.metronome_on = on;
+        if !on {
+            return;
+        }
+        // Clique só existe no retorno: ligar o metrônomo abre
+        // a saída de escuta se ela estiver fechada, sem ligar
+        // retorno de faixa nenhuma.
+        if self.monitor_output.is_none() && self.monitor_opening.is_none() {
+            self.apply_monitor_explicit();
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.metronome_stop = Arc::clone(&stop);
+        let bpm = self.metronome_bpm.clamp(30, 240) as u64;
+        std::thread::Builder::new()
+            .name("toma-metronomo".to_string())
+            .spawn(move || {
+                let interval = Duration::from_millis(60_000 / bpm.max(1));
+                let mut beat: u64 = 0;
+                let mut next = Instant::now();
+                while !stop.load(Ordering::SeqCst) {
+                    let now = Instant::now();
+                    if now < next {
+                        std::thread::sleep((next - now).min(Duration::from_millis(20)));
+                        continue;
+                    }
+                    audio_win::play_monitor_click(beat % 4 == 0);
+                    beat += 1;
+                    next += interval;
+                    if next < Instant::now() {
+                        next = Instant::now() + interval;
+                    }
+                }
+            })
+            .ok();
+    }
+
+    fn add_marker(&mut self) {
+        if self.recorder.state != RecorderState::Recording {
+            return;
+        }
+        let Some(started) = self.rec_started else {
+            return;
+        };
+        let ms = started.elapsed().as_millis() as u64;
+        let title = format!("{} {}", t("Marcador"), self.markers.len() + 1);
+        self.markers.push((ms, title));
+        self.status = format!(
+            "{} {} · {}",
+            t("Marcador"),
+            self.markers.len(),
+            t("marcadores viram capítulos no MKV")
+        );
+    }
+
+    fn mark_good_take(&mut self) {
+        let Some(path) = self.last_recording.clone() else {
+            self.status = t("Grave uma tomada primeiro para marcar como boa.").to_string();
+            return;
+        };
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if stem.ends_with("-boa") {
+            self.status = format!("{}: {}", t("tomada boa marcada"), path.display());
+            return;
+        }
+        let good = path.with_file_name(format!("{stem}-boa.mkv"));
+        match std::fs::rename(&path, &good) {
+            Ok(()) => {
+                self.last_recording = Some(good.clone());
+                self.status = format!("{}: {}", t("tomada boa marcada"), good.display());
+                log_line(&format!("tomada boa marcada: {}", good.display()));
+                self.refresh_library();
+            }
+            Err(e) => {
+                self.error_banner = Some(format!("não consegui marcar a tomada boa: {e}"));
+            }
+        }
+    }
+
+    fn measure_calibration(&mut self) {
+        // Pico da sessão da captura do Tank-G e ruído de fundo
+        // medidos na captura real; o conselho vem do núcleo.
+        let (peak, noise) = match &self.tank_capture {
+            Some(c) => (
+                c.session_peak_db().unwrap_or(f32::NEG_INFINITY),
+                c.noise_floor_db().unwrap_or(f32::NEG_INFINITY),
+            ),
+            None => (f32::NEG_INFINITY, f32::NEG_INFINITY),
+        };
+        let advice = toma_core::studio::gain_advice(peak, noise);
+        use toma_core::studio::GainStatus;
+        self.calibration_result = match advice.status {
+            GainStatus::NoSignal => {
+                t("Nenhum sinal medido. Confira o Tank-G conectado e toque de novo.").to_string()
+            }
+            GainStatus::Clipping => {
+                t("Está clipando. Abaixe o ganho antes do Toma e meça de novo.").to_string()
+            }
+            GainStatus::Ok => t("Nível bom, dentro da zona alvo. Não mexa no ganho.").to_string(),
+            GainStatus::TooHot => format!(
+                "{} {:.0} {}",
+                t("Abaixe o ganho em cerca de"),
+                advice.adjust_db.abs(),
+                t("dB antes do Toma, no pedal ou na entrada do Windows.")
+            ),
+            GainStatus::TooQuiet => format!(
+                "{} {:.0} {}",
+                t("Suba o ganho em cerca de"),
+                advice.adjust_db.abs(),
+                t("dB antes do Toma, no pedal ou na entrada do Windows.")
+            ),
+        };
+        if peak.is_finite() {
+            self.calibration_result = format!(
+                "{} ({} {:.1} dB)",
+                self.calibration_result,
+                t("Medir pico agora"),
+                peak
+            );
+        }
+    }
+
+    fn start_export(&mut self, name: &str) {
+        if self.export_job.is_some() {
+            return;
+        }
+        let input = self.library_path(name);
+        let stem = name.trim_end_matches(".mkv").to_string();
+        let output = self.recordings_path().join(format!("{stem}-postar.mp4"));
+        let vertical = self.export_vertical;
+        let cut = self.export_cut_silence;
+        let shared: Arc<Mutex<Option<Result<String, String>>>> = Arc::new(Mutex::new(None));
+        self.export_job = Some(Arc::clone(&shared));
+        self.export_target = Some(name.to_string());
+        self.status = format!("{}: {}", t("Exportando"), output.display());
+        std::thread::Builder::new()
+            .name("toma-exportar".to_string())
+            .spawn(move || {
+                let result = (|| -> Result<String, String> {
+                    let ffmpeg = record::find_ffmpeg()
+                        .ok_or_else(|| "ffmpeg não encontrado ao lado do Toma".to_string())?;
+                    let args = toma_core::studio::export_mp4_args(
+                        &input.to_string_lossy(),
+                        &output.to_string_lossy(),
+                        vertical,
+                        cut,
+                    );
+                    let mut cmd = std::process::Command::new(ffmpeg);
+                    cmd.args(&args);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x0800_0000);
+                    }
+                    let out = cmd.output().map_err(|e| format!("exportar: {e}"))?;
+                    if !out.status.success() {
+                        let tail: String = String::from_utf8_lossy(&out.stderr)
+                            .lines()
+                            .last()
+                            .unwrap_or("ffmpeg recusou a exportação")
+                            .to_string();
+                        return Err(tail);
+                    }
+                    let size = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+                    if size == 0 {
+                        return Err("exportação vazia, nada foi salvo".to_string());
+                    }
+                    Ok(format!("{} ({size} bytes)", output.display()))
+                })();
+                if let Ok(mut slot) = shared.lock() {
+                    *slot = Some(result);
+                }
+            })
+            .ok();
+    }
+
+    fn choose_backup_folder(&mut self) {
+        if self.split_folder_pick.is_some() || self.backup_job.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.split_folder_pick = Some(rx);
+        self.backup_after_pick = true;
+        let titulo = t("Cópia de segurança conferida").to_string();
+        let inicial = if self.split_folder.is_empty() {
+            self.folder_path.clone()
+        } else {
+            self.split_folder.clone()
+        };
+        std::thread::Builder::new()
+            .name("toma-copia-pasta".to_string())
+            .spawn(move || {
+                let picked =
+                    std::panic::catch_unwind(|| windows::escolher_pasta(&titulo, Some(&inicial)))
+                        .unwrap_or(None);
+                let _ = tx.send(picked);
+            })
+            .ok();
+    }
+
+    fn start_backup(&mut self) {
+        if self.backup_job.is_some() {
+            return;
+        }
+        let source = self.recordings_path();
+        let shared: Arc<Mutex<Option<Result<String, String>>>> = Arc::new(Mutex::new(None));
+        self.backup_job = Some(Arc::clone(&shared));
+        self.backup_status = format!("{}…", t("Cópia de segurança conferida"));
+        let pick = self.split_folder.clone();
+        std::thread::Builder::new()
+            .name("toma-copia".to_string())
+            .spawn(move || {
+                let result = (|| -> Result<String, String> {
+                    if pick.trim().is_empty() {
+                        return Err(
+                            "escolha a pasta de destino em Separar faixas ou nos Ajustes de arquivo antes da cópia"
+                                .to_string(),
+                        );
+                    }
+                    let dest_root = PathBuf::from(&pick).join("Toma-copia-conferida");
+                    std::fs::create_dir_all(&dest_root)
+                        .map_err(|e| format!("criar pasta da cópia: {e}"))?;
+                    let mut entries: Vec<(String, u64, String)> = Vec::new();
+                    let read = std::fs::read_dir(&source)
+                        .map_err(|e| format!("ler gravações: {e}"))?;
+                    for entry in read.flatten() {
+                        let path = entry.path();
+                        if !path.is_file() {
+                            continue;
+                        }
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name == "toma.log" || name.starts_with('.') {
+                            continue;
+                        }
+                        let data = std::fs::read(&path)
+                            .map_err(|e| format!("ler {name}: {e}"))?;
+                        let hash = toma_core::studio::sha256_hex(&data);
+                        let target = dest_root.join(&name);
+                        std::fs::write(&target, &data)
+                            .map_err(|e| format!("copiar {name}: {e}"))?;
+                        let copied = std::fs::read(&target)
+                            .map_err(|e| format!("relêr {name}: {e}"))?;
+                        let copied_hash = toma_core::studio::sha256_hex(&copied);
+                        if copied_hash != hash {
+                            return Err(format!(
+                                "conferência falhou em {name}: a cópia não bate com a origem"
+                            ));
+                        }
+                        entries.push((name, data.len() as u64, hash));
+                    }
+                    entries.sort();
+                    let manifest = toma_core::studio::backup_manifest(&entries);
+                    std::fs::write(dest_root.join("conferencia.sha256.txt"), manifest)
+                        .map_err(|e| format!("gravar conferência: {e}"))?;
+                    Ok(format!(
+                        "{}: {} {} · {}",
+                        dest_root.display(),
+                        entries.len(),
+                        "arquivos",
+                        dest_root.display()
+                    ))
+                })();
+                if let Ok(mut slot) = shared.lock() {
+                    *slot = Some(result);
+                }
+            })
+            .ok();
+    }
+
+    fn apply_global_hotkey(&mut self) {
+        if !self.global_hotkey_on {
+            windows::remover_atalho_global();
+            return;
+        }
+        match toma_core::studio::parse_hotkey(&self.global_hotkey) {
+            Some(hotkey) => {
+                if let Err(e) =
+                    windows::registrar_atalho_global(hotkey.modifiers(), hotkey.vk_code())
+                {
+                    self.error_banner = Some(format!(
+                        "{} ({e})",
+                        t("A tecla global já está em uso por outro programa. Escolha outra.")
+                    ));
+                    self.global_hotkey_on = false;
+                }
+            }
+            None => {
+                self.error_banner = Some(
+                    t("A tecla global já está em uso por outro programa. Escolha outra.")
+                        .to_string(),
+                );
+                self.global_hotkey_on = false;
+            }
+        }
+    }
+
+    /// Relógio da rodada 1.6.0 no tique lento: contagem,
+    /// atalho global, exportação e cópia conferida.
+    fn poll_studio(&mut self) -> bool {
+        let mut dirty = false;
+        if self.backup_after_pick {
+            if let Some(rx) = &self.split_folder_pick {
+                if let Ok(picked) = rx.try_recv() {
+                    self.split_folder_pick = None;
+                    self.backup_after_pick = false;
+                    if let Some(path) = picked {
+                        self.split_folder = path;
+                        self.persist();
+                        self.start_backup();
+                    }
+                    dirty = true;
+                }
+            }
+        }
+        if let Some(until) = self.countdown_until {
+            let remaining = until.saturating_duration_since(Instant::now());
+            let secs_left =
+                remaining.as_secs() as i64 + if remaining.subsec_millis() > 0 { 1 } else { 0 };
+            if secs_left != self.countdown_last_click && secs_left > 0 {
+                self.countdown_last_click = secs_left;
+                audio_win::play_monitor_click(secs_left == 1);
+                self.status = format!(
+                    "{} {} · {}",
+                    t("Gravando em"),
+                    secs_left,
+                    t("clique de novo para cancelar a contagem")
+                );
+                dirty = true;
+            }
+            if Instant::now() >= until {
+                self.countdown_until = None;
+                self.start_recording();
+                dirty = true;
+            }
+        }
+        if self.global_hotkey_on && windows::atalho_global_pressionado() {
+            self.request_record();
+            dirty = true;
+        }
+        if let Some(job) = &self.export_job {
+            let done = job.lock().ok().and_then(|mut slot| slot.take());
+            if let Some(result) = done {
+                self.export_job = None;
+                match result {
+                    Ok(path) => {
+                        self.status = format!("{}: {}", t("exportado e conferido"), path);
+                        self.refresh_library();
+                    }
+                    Err(e) => {
+                        self.error_banner = Some(e);
+                    }
+                }
+                dirty = true;
+            }
+        }
+        if let Some(job) = &self.backup_job {
+            let done = job.lock().ok().and_then(|mut slot| slot.take());
+            if let Some(result) = done {
+                self.backup_job = None;
+                match result {
+                    Ok(text) => {
+                        self.backup_status = format!("{} · {}", t("cópia conferida pronta"), text);
+                        self.status = self.backup_status.clone();
+                    }
+                    Err(e) => {
+                        self.backup_status = e.clone();
+                        self.error_banner = Some(e);
+                    }
+                }
+                dirty = true;
+            }
+        }
+        dirty
     }
 
     fn start_recording(&mut self) {
@@ -5501,6 +6273,7 @@ impl Toma {
                             let mut last_seq: u64 = 0;
                             let mut last_frame: Option<Arc<Vec<u8>>> = None;
                             let mut last_scaled_seq: u64 = 0;
+                            let mut fit_x_map: Vec<usize> = Vec::new();
                             while !thread_stop.load(Ordering::SeqCst) {
                                 let deadline =
                                     started + Duration::from_millis(stats.written * 1000 / fps);
@@ -5529,12 +6302,15 @@ impl Toma {
                                             // rawvideo dessincroniza
                                             // o ffmpeg e derruba a
                                             // gravação.
-                                            let scaled = toma_core::fit_bgra_exact(
+                                            let mut scaled = Vec::new();
+                                            toma_core::fit_bgra_exact_into(
                                                 &frame.pixels,
                                                 frame.width,
                                                 frame.height,
                                                 pipe.width,
                                                 pipe.height,
+                                                &mut scaled,
+                                                &mut fit_x_map,
                                             );
                                             last_frame = Some(Arc::new(scaled));
                                         }
@@ -5606,6 +6382,8 @@ impl Toma {
         }
         self.rec_audio = audios;
         self.rec_dir = Some(temp);
+        self.markers.clear();
+        self.rec_started = Some(Instant::now());
         self.error_banner = None;
         self.recorder.apply(RecorderEvent::Start);
         self.status = if has_video {
@@ -5702,6 +6480,37 @@ impl Toma {
                 },
             ) {
                 Ok(()) => {
+                    // Marcadores viram capítulos no MKV por
+                    // remux sem reencodar; falha aqui não perde
+                    // a gravação, só avisa e mantém o arquivo.
+                    if !self.markers.is_empty() {
+                        let duration_ms = self
+                            .rec_started
+                            .map(|at| at.elapsed().as_millis() as u64)
+                            .unwrap_or(0);
+                        let chapters: Vec<toma_core::studio::Chapter> = self
+                            .markers
+                            .iter()
+                            .map(|(ms, title)| toma_core::studio::Chapter {
+                                start_ms: *ms,
+                                title: title.clone(),
+                            })
+                            .collect();
+                        let meta =
+                            toma_core::studio::chapters_to_ffmetadata(&chapters, duration_ms);
+                        if let Err(e) = apply_chapters(&out, &meta) {
+                            log_line(&format!("capítulos não entraram: {e}"));
+                            self.error_banner = Some(format!("Gravação salva sem capítulos: {e}"));
+                        } else {
+                            log_line(&format!(
+                                "{} marcadores viraram capítulos em {}",
+                                chapters.len(),
+                                out.display()
+                            ));
+                        }
+                    }
+                    self.last_recording = Some(out.clone());
+                    self.take_number = self.take_number.saturating_add(1).max(1);
                     self.status = format!("salvo {}", out.display());
                     if self.ask_name {
                         let stem = out
@@ -6585,11 +7394,9 @@ impl Toma {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         // Pânico aqui vira mensagem e
                                         // log, nunca fecha o app mudo.
-                                        let recording = this.recorder.state == RecorderState::Recording;
                                         let result = std::panic::catch_unwind(
                                             std::panic::AssertUnwindSafe(|| {
-                                                if recording { this.stop_recording(); }
-                                                else { this.start_recording(); }
+                                                this.request_record();
                                             }));
                                         if result.is_err() {
                                             log_line("pânico capturado ao gravar ou parar, app continua aberto");
@@ -6604,7 +7411,8 @@ impl Toma {
                             )
                             .child(div().text_size(px(24.)).font_weight(FontWeight::BOLD).child(self.recorder.clock()))
                             .child(div().flex_1().flex().flex_col().min_w(px(0.)).child(div().min_w(px(0.)).text_color(rgb(MUTED)).child(self.next_recording_name())).child(div().text_color(rgb(MUTED)).child(t("faixa 1 mistura, demais faixas com o nome de cada dispositivo").to_string()))),
-                    ),
+                    )
+                    .child(self.studio_transport(cx)),
             )
             // Mixer vertical à direita.
             .child(
@@ -6671,6 +7479,118 @@ impl Toma {
                     )
                     .child(self.monitor_footer(cx)),
             )
+    }
+
+    /// Linha do estúdio sob o transporte, na mesma linguagem
+    /// visual: marcador e tomada durante a gravação, tomada
+    /// boa e próxima depois, metrônomo e contagem sempre.
+    /// Quebra de linha ligada para nenhum idioma cortar.
+    fn studio_transport(&self, cx: &mut Context<Self>) -> Div {
+        let recording = self.recorder.state == RecorderState::Recording;
+        let counting = self.countdown_until.is_some();
+        let btn = |id: &'static str, label: String, active: bool| {
+            div()
+                .id(id)
+                .occlude()
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .border_1()
+                .border_color(rgb(if active { AMBER } else { 0x4a443e }))
+                .bg(rgb(if active { 0x2a2113 } else { BAR }))
+                .when(active, |d| {
+                    d.text_color(rgb(0xfbbf24)).font_weight(FontWeight::BOLD)
+                })
+                .hover(|st| st.bg(rgb(0x3a342f)))
+                .child(label)
+        };
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(div().text_color(rgb(MUTED)).child(format!(
+                "{} {:02}",
+                t("Tomada"),
+                self.take_number
+            )))
+            .when(recording, |d| {
+                d.child(
+                    btn(
+                        "studio-marker",
+                        format!("{} ({})", t("Marcador"), self.markers.len()),
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.guard("add_marker", |a| a.add_marker());
+                        cx.notify();
+                    })),
+                )
+            })
+            .when(!recording, |d| {
+                d.child(
+                    btn("studio-good", t("Marcar tomada boa").to_string(), false).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.guard("mark_good", |a| a.mark_good_take());
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    btn("studio-next-take", t("Próxima tomada").to_string(), false).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.take_number = this.take_number.saturating_add(1).max(1);
+                            this.status = format!("{} {:02}", t("Tomada"), this.take_number);
+                            cx.notify();
+                        }),
+                    ),
+                )
+            })
+            .child(
+                btn(
+                    "studio-metronome",
+                    format!("{} {} BPM", t("Metrônomo"), self.metronome_bpm),
+                    self.metronome_on,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let on = !this.metronome_on;
+                    this.guard("metronome", |a| a.set_metronome(on));
+                    cx.notify();
+                })),
+            )
+            .child(
+                btn("studio-bpm-down", "-".to_string(), false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.metronome_bpm = (this.metronome_bpm - 5).clamp(30, 240);
+                        if this.metronome_on {
+                            this.set_metronome(true);
+                        }
+                        this.persist();
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                btn("studio-bpm-up", "+".to_string(), false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.metronome_bpm = (this.metronome_bpm + 5).clamp(30, 240);
+                        if this.metronome_on {
+                            this.set_metronome(true);
+                        }
+                        this.persist();
+                        cx.notify();
+                    },
+                )),
+            )
+            .when(counting, |d| {
+                d.child(
+                    div()
+                        .text_color(rgb(0xfbbf24))
+                        .font_weight(FontWeight::BOLD)
+                        .child(self.status.clone()),
+                )
+            })
     }
 
     fn monitor_footer(&self, cx: &mut Context<Self>) -> Div {
@@ -6875,6 +7795,7 @@ impl Toma {
                                             }
                                         }
                                         this.split_target = None;
+                                        this.export_target = None;
                                         this.name_prompt = None;
                                         this.text_focus = 0;
                                         cx.notify();
@@ -6922,15 +7843,12 @@ impl Toma {
                     .direct_lan_ip
                     .as_deref()
                     .and_then(|ip| receiver.pairing_payload(ip));
+                // QR em cache pela carga: gerar os módulos a
+                // cada desenho do painel era trabalho repetido
+                // idêntico enquanto o código não gira.
                 let modules: Vec<bool> = payload
                     .as_deref()
-                    .and_then(|text| qrcode::QrCode::new(text.as_bytes()).ok())
-                    .map(|qr| {
-                        qr.to_colors()
-                            .into_iter()
-                            .map(|c| c == qrcode::Color::Dark)
-                            .collect()
-                    })
+                    .map(qr_modules_cached)
                     .unwrap_or_default();
                 let side = (modules.len() as f64).sqrt() as usize;
                 let qr_canvas = canvas(
@@ -7584,6 +8502,58 @@ impl Toma {
                 );
             out.push(self.overlay_panel(t("Nome da gravação").to_string(), body, cx));
         }
+        // Exportar pronto para postar: MP4 com corte de
+        // silêncio e vertical, original intacto.
+        if let Some(name) = self.export_target.clone() {
+            let exporting = self.export_job.is_some();
+            let body = div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(div().text_color(rgb(MUTED)).child(name.clone()))
+                .child(div().text_color(rgb(MUTED)).child(
+                    t("MP4 pronto para postar, com corte de silêncio e vertical quando escolhido. O original fica intacto.").to_string(),
+                ))
+                .child(self.toggle_row(
+                    "export-cut",
+                    t("Cortar silêncio"),
+                    self.export_cut_silence,
+                    cx,
+                    |a| a.export_cut_silence = !a.export_cut_silence,
+                ))
+                .child(self.toggle_row(
+                    "export-vertical",
+                    t("Vertical 9:16"),
+                    self.export_vertical,
+                    cx,
+                    |a| a.export_vertical = !a.export_vertical,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            action(
+                                "export-run",
+                                if exporting {
+                                    format!("{}…", t("Exportando"))
+                                } else {
+                                    t("Exportar MP4").to_string()
+                                },
+                                true,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.export_job.is_none() {
+                                    let name = name.clone();
+                                    this.guard("export", |a| a.start_export(&name));
+                                }
+                                cx.notify();
+                            })),
+                        ),
+                );
+            out.push(self.overlay_panel(t("Exportar para postar").to_string(), body, cx));
+        }
         out
     }
 
@@ -7714,6 +8684,7 @@ impl Toma {
             let name_details = item.name.clone();
             let name_clarity = item.name.clone();
             let name_split = item.name.clone();
+            let name_export = item.name.clone();
             let selected = self.library_selected.as_deref() == Some(item.name.as_str());
             let btn = |id: &'static str, label: &str| {
                 div()
@@ -7837,6 +8808,12 @@ impl Toma {
                                     cx.notify();
                                 },
                             )))
+                            .child(btn("lib-export", t("Exportar para postar")).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.export_target = Some(name_export.clone());
+                                    cx.notify();
+                                }),
+                            ))
                             .child(btn("lib-delete", t("Excluir")).on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.delete_target = Some(name_delete.clone());
@@ -8303,6 +9280,83 @@ impl Toma {
                     .child(format!("{}: {error}", t("Erro de captura da voz"))),
             );
         }
+        content = content
+            .child(
+                div()
+                    .py_2()
+                    .font_weight(FontWeight::BOLD)
+                    .child(t("Calibração guiada de ganho").to_string()),
+            )
+            .child(div().text_color(rgb(MUTED)).child(
+                t("Toque o trecho mais forte por alguns segundos. O Toma mede o pico e diz quanto ajustar para a zona alvo entre -12 e -6 dB.").to_string(),
+            ))
+            .child(
+                div()
+                    .id("measure-calibration")
+                    .occlude()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(rgb(AMBER))
+                    .bg(rgb(0x2a2113))
+                    .text_color(rgb(0xfbbf24))
+                    .hover(|st| st.bg(rgb(0x3a2a13)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.guard("calibration", |a| a.measure_calibration());
+                        cx.notify();
+                    }))
+                    .child(t("Medir pico agora").to_string()),
+            )
+            .when(!self.calibration_result.is_empty(), |d| {
+                d.child(
+                    div()
+                        .py_2()
+                        .text_color(rgb(0x4ade80))
+                        .child(self.calibration_result.clone()),
+                )
+            })
+            .child(self.choice_row(
+                "set-countdown",
+                t("Contagem regressiva"),
+                if self.countdown_secs == 0 {
+                    t("Sem contagem").to_string()
+                } else {
+                    format!("{} s", self.countdown_secs)
+                },
+                cx,
+                |a| {
+                    a.countdown_secs = match a.countdown_secs {
+                        0 => 3,
+                        3 => 5,
+                        5 => 10,
+                        _ => 0,
+                    }
+                },
+            ))
+            .child(div().text_color(rgb(MUTED)).text_size(px(11.)).child(
+                t("segundos antes de gravar, só no retorno, nunca gravado nas faixas").to_string(),
+            ))
+            .child(self.choice_row(
+                "set-metronome-bpm",
+                t("Metrônomo"),
+                format!("{} BPM", self.metronome_bpm),
+                cx,
+                |a| {
+                    a.metronome_bpm = if a.metronome_bpm >= 180 {
+                        60
+                    } else {
+                        a.metronome_bpm + 10
+                    };
+                    if a.metronome_on {
+                        a.set_metronome(true);
+                    }
+                },
+            ))
+            .child(div().text_color(rgb(MUTED)).text_size(px(11.)).child(
+                t("Só no retorno, nunca gravado nas faixas. Ligue o retorno para ouvir o clique.").to_string(),
+            ));
         content
     }
 
@@ -8726,6 +9780,34 @@ impl Toma {
                 .child(div().text_color(rgb(MUTED)).child(
                     t("Qualidade vale para a próxima gravação, sem ampliar além do que a câmera entrega.").to_string(),
                 ))
+                .child(self.choice_row(
+                    "set-guides",
+                    t("Guias de enquadramento"),
+                    [t("Sem guias"), t("Terços"), t("Área segura e centro")][self.guides.min(2)]
+                        .to_string(),
+                    cx,
+                    |a| {
+                        a.guides = (a.guides + 1) % 3;
+                        a.preview_shared
+                            .guides
+                            .store(a.guides as u32, Ordering::Relaxed);
+                    },
+                ))
+                .child(self.toggle_row(
+                    "set-mirror",
+                    t("Espelho só na prévia"),
+                    self.mirror_preview,
+                    cx,
+                    |a| {
+                        a.mirror_preview = !a.mirror_preview;
+                        a.preview_shared
+                            .mirror
+                            .store(a.mirror_preview, Ordering::Relaxed);
+                    },
+                ))
+                .child(div().text_color(rgb(MUTED)).text_size(px(11.)).child(
+                    t("Só na prévia, nunca gravado.").to_string(),
+                ))
                 .child(self.toggle_row(
                     "set-broadcast-cam",
                     t("Fundo virtual e enquadramento pelo Broadcast"),
@@ -8866,6 +9948,42 @@ impl Toma {
                 .child(
                     div()
                         .py_2()
+                        .font_weight(FontWeight::BOLD)
+                        .child(t("Cópia de segurança conferida").to_string()),
+                )
+                .child(div().text_color(rgb(MUTED)).child(
+                    t("Copia as gravações para outra pasta e confere cada arquivo com SHA-256. Nada é apagado da origem.").to_string(),
+                ))
+                .child(
+                    div()
+                        .id("make-backup")
+                        .occlude()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(rgb(AMBER))
+                        .bg(rgb(0x2a2113))
+                        .text_color(rgb(0xfbbf24))
+                        .hover(|st| st.bg(rgb(0x3a2a13)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.guard("backup", |a| a.choose_backup_folder());
+                            cx.notify();
+                        }))
+                        .child(t("Fazer cópia conferida").to_string()),
+                )
+                .when(!self.backup_status.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .py_2()
+                            .text_color(rgb(MUTED))
+                            .child(self.backup_status.clone()),
+                    )
+                })
+                .child(
+                    div()
+                        .py_2()
                         .text_color(rgb(MUTED))
                         .child(t("Arquivo MKV com faixas separadas sem perda.").to_string()),
                 ),
@@ -8900,9 +10018,79 @@ impl Toma {
                     cx,
                     |a| {
                         let wanted = !a.launch_with_windows;
-                        match windows::definir_autostart(wanted) {
+                        match windows::definir_autostart_com_opcoes(
+                            wanted,
+                            a.start_minimized_autostart,
+                        ) {
                             Ok(()) => a.launch_with_windows = wanted,
+                            Err(e) if e.starts_with(windows::ERRO_AUTOSTART_LOJA) => {
+                                a.error_banner = Some(
+                                    t("Na Microsoft Store, o início com o Windows é controlado pela tarefa de início do pacote. Abra as configurações de inicialização do Windows para ligar ou desligar.")
+                                        .to_string(),
+                                )
+                            }
                             Err(e) => a.error_banner = Some(e),
+                        }
+                    },
+                ))
+                .child(self.toggle_row(
+                    "set-start-minimized",
+                    t("Iniciar minimizado só quando abrir com o Windows"),
+                    self.start_minimized_autostart,
+                    cx,
+                    |a| {
+                        a.start_minimized_autostart = !a.start_minimized_autostart;
+                        if a.launch_with_windows {
+                            if let Err(e) = windows::definir_autostart_com_opcoes(
+                                true,
+                                a.start_minimized_autostart,
+                            ) {
+                                a.error_banner = Some(e);
+                            }
+                        }
+                    },
+                ))
+                .child(div().text_color(rgb(MUTED)).text_size(px(11.)).child(
+                    t("Abrir pelo atalho continua abrindo normal. Minimizado vale só para o início automático.").to_string(),
+                ))
+                .when(windows::autostart_empacotado(), |d| {
+                    d.child(div().text_color(rgb(0xe8a33d)).text_size(px(11.)).child(
+                        t("Na Microsoft Store, o início com o Windows é controlado pela tarefa de início do pacote. Abra as configurações de inicialização do Windows para ligar ou desligar.").to_string(),
+                    ))
+                })
+                .child(
+                    div()
+                        .py_2()
+                        .font_weight(FontWeight::BOLD)
+                        .child(t("Atalho global e pedal").to_string()),
+                )
+                .child(div().text_color(rgb(MUTED)).child(
+                    t("Tecla global que grava e para mesmo com o Toma em segundo plano. Pedal que manda tecla usa a mesma tecla.").to_string(),
+                ))
+                .child(self.toggle_row(
+                    "set-global-hotkey",
+                    t("Atalho global e pedal"),
+                    self.global_hotkey_on,
+                    cx,
+                    |a| {
+                        a.global_hotkey_on = !a.global_hotkey_on;
+                        a.apply_global_hotkey();
+                    },
+                ))
+                .child(self.choice_row(
+                    "set-global-key",
+                    t("Tecla global"),
+                    self.global_hotkey.clone(),
+                    cx,
+                    |a| {
+                        let keys = ["F6", "F7", "F8", "F9", "F10", "F11", "F12"];
+                        let pos = keys
+                            .iter()
+                            .position(|k| *k == a.global_hotkey)
+                            .unwrap_or(2);
+                        a.global_hotkey = keys[(pos + 1) % keys.len()].to_string();
+                        if a.global_hotkey_on {
+                            a.apply_global_hotkey();
                         }
                     },
                 )),
@@ -9030,6 +10218,7 @@ impl Render for Toma {
                     this.rename_target = None;
                     this.delete_target = None;
                     this.details_target = None;
+                    this.export_target = None;
                     this.name_prompt = None;
                     this.text_focus = 0;
                     this.text_anchor = None;
@@ -9044,11 +10233,11 @@ impl Render for Toma {
                         _ => key == "r" && modifiers.control && !modifiers.shift,
                     };
                     if wanted {
-                        if this.recorder.state == RecorderState::Recording {
-                            this.stop_recording();
-                        } else {
-                            this.start_recording();
-                        }
+                        this.request_record();
+                        cx.notify();
+                    }
+                    if key == "m" && this.recorder.state == RecorderState::Recording {
+                        this.add_marker();
                         cx.notify();
                     }
                     return;
@@ -9429,6 +10618,13 @@ fn main() {
                 |_, cx| cx.new(Toma::new),
             )
             .expect("abrir a janela do Toma");
+            // Minimizado só vale na abertura pelo início
+            // automático com a opção ligada: atalho, menu
+            // Iniciar e segunda abertura abrem normal.
+            if windows::abertura_por_autostart() && windows::abertura_minimizada() {
+                windows::esconder_janela();
+                log_line("abertura pelo início automático minimizada para a bandeja");
+            }
             // Janela destruída encerra de verdade: captura,
             // retorno e ffmpeg encerram com o processo. Esconder
             // para a bandeja não passa por aqui, a janela não é

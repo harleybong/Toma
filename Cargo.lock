@@ -6077,7 +6077,7 @@ dependencies = [
 
 [[package]]
 name = "toma"
-version = "1.5.7"
+version = "1.6.0"
 dependencies = [
  "embed-resource",
  "gpui",
@@ -6091,7 +6091,7 @@ dependencies = [
 
 [[package]]
 name = "toma-core"
-version = "1.5.7"
+version = "1.6.0"
 dependencies = [
  "cc",
  "nnnoiseless",
@@ -6099,7 +6099,7 @@ dependencies = [
 
 [[package]]
 name = "toma-installer"
-version = "1.5.7"
+version = "1.6.0"
 dependencies = [
  "embed-resource",
  "flate2",

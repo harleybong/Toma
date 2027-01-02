@@ -160,17 +160,154 @@ pub fn scope_arg(scope: InstallScope) -> &'static str {
     }
 }
 
-/// Abre o instalador baixado sem cmd, no mesmo escopo.
-pub fn open_installer(path: &PathBuf, scope: InstallScope) -> Result<(), String> {
+/// Pasta das configurações, a mesma do config.txt
+/// (%APPDATA%\Toma no Windows), para o marcador de
+/// atualização morar ao lado delas e sobreviver à troca do
+/// executável pelo instalador.
+fn pasta_config() -> PathBuf {
+    let base = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".config")
+        });
+    base.join("Toma")
+}
+
+fn caminho_marcador_em(pasta: &std::path::Path) -> PathBuf {
+    pasta.join("atualizacao-pendente.txt")
+}
+
+fn gravar_marcador_em(pasta: &std::path::Path, versao_alvo: &str, instalador: &PathBuf) {
+    let _ = std::fs::create_dir_all(pasta);
+    let texto = format!("versao={versao_alvo}\ncaminho={}\n", instalador.display());
+    let _ = std::fs::write(caminho_marcador_em(pasta), texto);
+}
+
+fn ler_marcador_em(pasta: &std::path::Path) -> Option<(String, PathBuf)> {
+    let texto = std::fs::read_to_string(caminho_marcador_em(pasta)).ok()?;
+    let mut versao = None;
+    let mut caminho = None;
+    for linha in texto.lines() {
+        if let Some(valor) = linha.strip_prefix("versao=") {
+            versao = Some(valor.trim().to_string());
+        } else if let Some(valor) = linha.strip_prefix("caminho=") {
+            caminho = Some(PathBuf::from(valor.trim()));
+        }
+    }
+    match (versao, caminho) {
+        (Some(versao), Some(caminho)) if !versao.is_empty() => Some((versao, caminho)),
+        _ => None,
+    }
+}
+
+/// Resultado da conferência do marcador na abertura seguinte
+/// à abertura do instalador.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConfirmacaoAtualizacao {
+    /// A versão atual alcançou a alvo: atualização entrou.
+    Confirmada { versao_alvo: String },
+    /// Instalador foi aberto mas a versão atual ainda é a
+    /// antiga: cancelado, recusado ou não concluiu. O
+    /// caminho do instalador já baixado volta junto para a
+    /// tela oferecer abrir de novo sem baixar outra vez.
+    AindaNao {
+        versao_alvo: String,
+        caminho: PathBuf,
+    },
+}
+
+fn confirmar_em(pasta: &std::path::Path, versao_atual: &str) -> Option<ConfirmacaoAtualizacao> {
+    let marcador = caminho_marcador_em(pasta);
+    if !marcador.exists() {
+        return None;
+    }
+    let lido = ler_marcador_em(pasta);
+    // Marcador é de uma abertura só: limpa sempre, confirmada
+    // ou não, para a tela avisar uma vez e não a cada
+    // abertura. Marcador ilegível também sai e não vira
+    // aviso inventado.
+    let _ = std::fs::remove_file(&marcador);
+    let (versao_alvo, caminho) = lido?;
+    if toma_core::version_is_newer(&versao_alvo, versao_atual) {
+        Some(ConfirmacaoAtualizacao::AindaNao {
+            versao_alvo,
+            caminho,
+        })
+    } else {
+        Some(ConfirmacaoAtualizacao::Confirmada { versao_alvo })
+    }
+}
+
+/// Na abertura do app, confere se a atualização cujo
+/// instalador foi aberto na sessão anterior entrou de
+/// verdade: compara a versão atual com a alvo do marcador,
+/// limpa o marcador e devolve o resultado para a tela
+/// avisar. Sem marcador, None e nada a avisar.
+pub fn confirmar_atualizacao_pendente(versao_atual: &str) -> Option<ConfirmacaoAtualizacao> {
+    confirmar_em(&pasta_config(), versao_atual)
+}
+
+/// Versão embutida no nome do asset, Toma-1.6.0-instalador.exe,
+/// para a assinatura antiga de open_installer ainda gravar o
+/// marcador. Nome fora do padrão devolve None.
+fn versao_do_nome_instalador(path: &PathBuf) -> Option<String> {
+    let nome = path.file_name()?.to_string_lossy().to_string();
+    let resto = nome.strip_prefix("Toma-")?;
+    let versao = resto.split('-').next()?;
+    let partes: Vec<&str> = versao.split('.').collect();
+    if partes.len() == 3 && partes.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())) {
+        Some(versao.to_string())
+    } else {
+        None
+    }
+}
+
+/// Abre o instalador baixado sem cmd, no mesmo escopo,
+/// gravando antes o marcador pendente com a versão alvo e o
+/// caminho: na abertura seguinte,
+/// confirmar_atualizacao_pendente diz se entrou. Se o
+/// instalador nem abrir, o marcador sai junto, porque nada
+/// ficou pendente.
+pub fn open_installer_com_versao(
+    path: &PathBuf,
+    scope: InstallScope,
+    versao_alvo: &str,
+) -> Result<(), String> {
+    gravar_marcador_em(&pasta_config(), versao_alvo, path);
     let mut cmd = std::process::Command::new(path);
     no_window(&mut cmd);
     cmd.arg(scope_arg(scope)).arg("--update");
     if let Some(dir) = path.parent() {
         cmd.current_dir(dir);
     }
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("abrir o instalador baixado: {e}"))
+    match cmd.spawn() {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(caminho_marcador_em(&pasta_config()));
+            Err(format!("abrir o instalador baixado: {e}"))
+        }
+    }
+}
+
+/// Assinatura antiga: abre no mesmo escopo e, quando o nome
+/// do arquivo traz a versão, grava o marcador do mesmo
+/// jeito. A tela nova chama open_installer_com_versao com a
+/// tag da release.
+pub fn open_installer(path: &PathBuf, scope: InstallScope) -> Result<(), String> {
+    match versao_do_nome_instalador(path) {
+        Some(versao) => open_installer_com_versao(path, scope, &versao),
+        None => {
+            let mut cmd = std::process::Command::new(path);
+            no_window(&mut cmd);
+            cmd.arg(scope_arg(scope)).arg("--update");
+            if let Some(dir) = path.parent() {
+                cmd.current_dir(dir);
+            }
+            cmd.spawn()
+                .map(|_| ())
+                .map_err(|e| format!("abrir o instalador baixado: {e}"))
+        }
+    }
 }
 
 fn check_and_download(shared: &UpdateShared) -> Result<(), String> {
@@ -377,6 +514,48 @@ mod tests {
         assert!(!installer_confere(&path, 10), "sem MZ não é instalador");
         assert!(!installer_confere(&dir.join("nada.exe"), 0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marcador_confirma_uma_vez_e_limpa() {
+        let dir = std::env::temp_dir().join(format!("toma-marcador-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        assert_eq!(confirmar_em(&dir, "1.5.7"), None, "sem marcador, sem aviso");
+        let instalador = dir.join("Toma-1.6.0-instalador.exe");
+        gravar_marcador_em(&dir, "v1.6.0", &instalador);
+        assert_eq!(
+            confirmar_em(&dir, "1.6.0"),
+            Some(ConfirmacaoAtualizacao::Confirmada {
+                versao_alvo: "v1.6.0".to_string()
+            })
+        );
+        assert_eq!(confirmar_em(&dir, "1.6.0"), None, "marcador era de uma vez");
+        gravar_marcador_em(&dir, "v1.6.0", &instalador);
+        assert_eq!(
+            confirmar_em(&dir, "1.5.7"),
+            Some(ConfirmacaoAtualizacao::AindaNao {
+                versao_alvo: "v1.6.0".to_string(),
+                caminho: instalador.clone(),
+            })
+        );
+        assert_eq!(confirmar_em(&dir, "1.5.7"), None);
+        std::fs::write(caminho_marcador_em(&dir), "lixo").unwrap();
+        assert_eq!(
+            confirmar_em(&dir, "1.5.7"),
+            None,
+            "ilegível não inventa aviso"
+        );
+        assert!(!caminho_marcador_em(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn versao_sai_do_nome_do_asset() {
+        assert_eq!(
+            versao_do_nome_instalador(&PathBuf::from("Toma-1.6.0-instalador.exe")).as_deref(),
+            Some("1.6.0")
+        );
+        assert_eq!(versao_do_nome_instalador(&PathBuf::from("outro.exe")), None);
     }
 
     #[test]

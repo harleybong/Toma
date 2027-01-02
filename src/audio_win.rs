@@ -689,6 +689,21 @@ fn push_monitor(slot: u32, samples: &[f32]) {
     }
 }
 
+/// Clique do metrônomo e da contagem, só no retorno: entra
+/// no anel de escuta como estéreo e nunca passa pela
+/// captura nem pela escrita das faixas. Sem saída aberta o
+/// anel tem teto de um segundo e o clique some sem crescer.
+pub fn play_monitor_click(accent: bool) {
+    let rate = monitor_target_rate();
+    let mono = toma_core::studio::generate_click_samples(rate, accent);
+    let mut stereo = Vec::with_capacity(mono.len() * 2);
+    for sample in mono {
+        stereo.push(sample);
+        stereo.push(sample);
+    }
+    push_monitor(0, &stereo);
+}
+
 /// Texto de um pânico capturado, para erro visível e log em
 /// vez de thread morta em silêncio.
 pub(crate) fn panic_text(payload: &Box<dyn std::any::Any + Send>) -> String {

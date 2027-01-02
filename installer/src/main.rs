@@ -61,10 +61,6 @@ const PAYLOAD: &[(&str, &[u8])] = &[
     ),
 ];
 
-fn has_payload() -> bool {
-    PAYLOAD.iter().all(|(_, data)| !data.is_empty())
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lang {
     Pt,
@@ -149,6 +145,9 @@ const TEXTS: &[(&str, &str, &str)] = &[
     ("Reinstala os arquivos da versão atual preservando configurações e gravações.", "Reinstalls the current version files keeping settings and recordings.", "Reinstala los archivos de la versión actual conservando ajustes y grabaciones."),
     ("Versão instalada", "Installed version", "Versión instalada"),
     ("versão não registrada", "unregistered version", "versión no registrada"),
+    ("O Windows não deu permissão de administrador. Nada foi alterado.", "Windows did not grant administrator permission. Nothing was changed.", "Windows no dio permiso de administrador. Nada cambió."),
+    ("Conferência final: executável byte a byte, registro lido de volta e marcador de instalação gravado", "Final check: executable byte for byte, registry read back and install marker written", "Verificación final: ejecutable byte a byte, registro leído de vuelta y marcador de instalación guardado"),
+    ("A instalação anterior no outro escopo não saiu; desinstale ela como administrador.", "The previous install in the other scope could not be removed; uninstall it as administrator.", "La instalación anterior en el otro alcance no se pudo eliminar; desinstálala como administrador."),
 ];
 
 fn tr(lang: Lang, pt: &str) -> &str {
@@ -200,7 +199,8 @@ struct Args {
     desktop: bool,
     start_menu: bool,
     lang: Option<Lang>,
-    cleanup: Option<(PathBuf, InstallScope)>,
+    cleanup: Option<(PathBuf, InstallScope, Option<PathBuf>)>,
+    cleanup_folder: Option<PathBuf>,
 }
 
 fn parse_args() -> Args {
@@ -214,6 +214,7 @@ fn parse_args() -> Args {
         start_menu: true,
         lang: None,
         cleanup: None,
+        cleanup_folder: None,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -231,6 +232,12 @@ fn parse_args() -> Args {
             "--lang=pt" => args.lang = Some(Lang::Pt),
             "--lang=en" => args.lang = Some(Lang::En),
             "--lang=es" => args.lang = Some(Lang::Es),
+            "--cleanup-folder" => {
+                if i + 1 < raw.len() {
+                    args.cleanup_folder = Some(PathBuf::from(&raw[i + 1]));
+                    i += 1;
+                }
+            }
             "--cleanup" => {
                 if i + 2 < raw.len() {
                     let scope = if raw[i + 2] == "all" {
@@ -238,8 +245,10 @@ fn parse_args() -> Args {
                     } else {
                         InstallScope::CurrentUser
                     };
-                    args.cleanup = Some((PathBuf::from(&raw[i + 1]), scope));
-                    i += 2;
+                    let dest = PathBuf::from(&raw[i + 1]);
+                    let backup = raw.get(i + 3).map(PathBuf::from);
+                    i += if backup.is_some() { 3 } else { 2 };
+                    args.cleanup = Some((dest, scope, backup));
                 }
             }
             _ => {}
@@ -342,6 +351,82 @@ impl Installer {
         folder_for(self.scope)
     }
 
+    /// Escopo de todos os usuários exige token elevado de
+    /// verdade. Sem ele, relança elevado uma única vez com as
+    /// mesmas escolhas; o marcador --elevated impede laço, e
+    /// permissão recusada para aqui com erro claro, sem tentar
+    /// escrever em Program Files ou HKLM sem elevação.
+    /// Retorna true quando o chamador deve parar.
+    fn ensure_elevated(&mut self, cx: &mut Context<Self>, uninstall: bool) -> bool {
+        if self.scope != InstallScope::AllUsers || is_elevated() {
+            return false;
+        }
+        if !self.elevated {
+            let mut extra = vec![
+                "--scope=all".to_string(),
+                "--elevated".to_string(),
+                format!("--lang={}", lang_code(self.lang)),
+            ];
+            if uninstall {
+                extra.push("--uninstall".to_string());
+            } else {
+                if self.update {
+                    extra.push("--update".to_string());
+                }
+                if !self.desktop_shortcut {
+                    extra.push("--desktop=0".to_string());
+                }
+                if !self.start_menu_shortcut {
+                    extra.push("--startmenu=0".to_string());
+                }
+            }
+            if relaunch_elevated(&extra) {
+                cx.quit();
+                return true;
+            }
+        }
+        if let Ok(mut slot) = self.progress.lock() {
+            slot.done = true;
+            slot.fraction = 1.0;
+            slot.error = Some(
+                tr(
+                    self.lang,
+                    "O Windows não deu permissão de administrador. Nada foi alterado.",
+                )
+                .to_string(),
+            );
+        }
+        self.step = if uninstall {
+            Step::Uninstalled
+        } else {
+            Step::Done
+        };
+        cx.notify();
+        true
+    }
+
+    fn spawn_work(
+        &mut self,
+        name: &str,
+        work: impl FnOnce(&Arc<Mutex<Progress>>) -> Result<Option<String>, String> + Send + 'static,
+    ) {
+        let progress = Arc::clone(&self.progress);
+        std::thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || {
+                let result = work(&progress);
+                if let Ok(mut slot) = progress.lock() {
+                    slot.done = true;
+                    slot.fraction = 1.0;
+                    match result {
+                        Ok(detail) => slot.detail = detail,
+                        Err(e) => slot.error = Some(e),
+                    }
+                }
+            })
+            .ok();
+    }
+
     fn start_install(&mut self, cx: &mut Context<Self>) {
         // Nunca instalar por cima com o Toma aberto: o Windows
         // trava o executavel em uso e a instalacao antiga fica.
@@ -350,55 +435,19 @@ impl Installer {
             cx.notify();
             return;
         }
-        // Todos os usuários sem administrador: relança elevado
-        // com as mesmas escolhas e fecha esta janela. Sem cmd.
-        if self.scope == InstallScope::AllUsers && !is_admin() && !self.elevated {
-            let mut extra = vec![
-                "--scope=all".to_string(),
-                "--elevated".to_string(),
-                format!(
-                    "--lang={}",
-                    match self.lang {
-                        Lang::Pt => "pt",
-                        Lang::En => "en",
-                        Lang::Es => "es",
-                    }
-                ),
-            ];
-            if self.update {
-                extra.push("--update".to_string());
-            }
-            if !self.desktop_shortcut {
-                extra.push("--desktop=0".to_string());
-            }
-            if !self.start_menu_shortcut {
-                extra.push("--startmenu=0".to_string());
-            }
-            if relaunch_elevated(&extra) {
-                cx.quit();
-                return;
-            }
+        if self.ensure_elevated(cx, false) {
+            return;
         }
         self.step = Step::Installing;
-        let progress = Arc::clone(&self.progress);
-        let scope = self.scope;
-        let desktop = self.desktop_shortcut;
-        let start_menu = self.start_menu_shortcut;
-        let lang = self.lang;
-        std::thread::Builder::new()
-            .name("toma-instalar".to_string())
-            .spawn(move || {
-                let result = do_install(scope, desktop, start_menu, lang, &progress);
-                if let Ok(mut slot) = progress.lock() {
-                    slot.done = true;
-                    slot.fraction = 1.0;
-                    match result {
-                        Ok(detail) => slot.detail = Some(detail),
-                        Err(e) => slot.error = Some(e),
-                    }
-                }
-            })
-            .ok();
+        let (scope, desktop, start_menu, lang) = (
+            self.scope,
+            self.desktop_shortcut,
+            self.start_menu_shortcut,
+            self.lang,
+        );
+        self.spawn_work("toma-instalar", move |progress| {
+            do_install(scope, desktop, start_menu, lang, progress).map(Some)
+        });
     }
 
     fn start_uninstall(&mut self, cx: &mut Context<Self>) {
@@ -407,21 +456,14 @@ impl Installer {
             cx.notify();
             return;
         }
+        if self.ensure_elevated(cx, true) {
+            return;
+        }
         self.step = Step::Uninstalling;
-        let progress = Arc::clone(&self.progress);
-        let scope = self.scope;
-        let lang = self.lang;
-        std::thread::Builder::new()
-            .name("toma-desinstalar".to_string())
-            .spawn(move || {
-                let result = do_uninstall(scope, lang, &progress);
-                if let Ok(mut slot) = progress.lock() {
-                    slot.done = true;
-                    slot.fraction = 1.0;
-                    slot.error = result.err();
-                }
-            })
-            .ok();
+        let (scope, lang) = (self.scope, self.lang);
+        self.spawn_work("toma-desinstalar", move |progress| {
+            do_uninstall(scope, lang, progress).map(|()| None)
+        });
     }
 }
 
@@ -552,6 +594,28 @@ fn hive(scope: InstallScope) -> &'static str {
     }
 }
 
+fn lang_code(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Pt => "pt",
+        Lang::En => "en",
+        Lang::Es => "es",
+    }
+}
+
+fn scope_name(scope: InstallScope) -> &'static str {
+    match scope {
+        InstallScope::CurrentUser => "user",
+        InstallScope::AllUsers => "all",
+    }
+}
+
+fn scope_arg(scope: InstallScope) -> &'static str {
+    match scope {
+        InstallScope::CurrentUser => "--scope=user",
+        InstallScope::AllUsers => "--scope=all",
+    }
+}
+
 fn uninstall_key(scope: InstallScope) -> String {
     format!(
         "{}\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Toma",
@@ -587,13 +651,42 @@ fn reg_ok(args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-fn is_admin() -> bool {
+/// Elevação de verdade, lida do token do processo
+/// (TokenElevation), não da associação a grupo: administrador
+/// com token filtrado do UAC não está elevado.
+fn is_elevated() -> bool {
     #[cfg(windows)]
     {
         extern "system" {
-            fn IsUserAnAdmin() -> i32;
+            fn GetCurrentProcess() -> isize;
+            fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
+            fn GetTokenInformation(
+                token: isize,
+                class: u32,
+                info: *mut u8,
+                len: u32,
+                returned: *mut u32,
+            ) -> i32;
+            fn CloseHandle(handle: isize) -> i32;
         }
-        unsafe { IsUserAnAdmin() != 0 }
+        unsafe {
+            let mut token: isize = 0;
+            // TOKEN_QUERY = 0x0008, TokenElevation = 20.
+            if OpenProcessToken(GetCurrentProcess(), 0x0008, &mut token) == 0 {
+                return false;
+            }
+            let mut elevation: u32 = 0;
+            let mut returned: u32 = 0;
+            let ok = GetTokenInformation(
+                token,
+                20,
+                &mut elevation as *mut u32 as *mut u8,
+                4,
+                &mut returned,
+            ) != 0;
+            CloseHandle(token);
+            ok && elevation != 0
+        }
     }
     #[cfg(not(windows))]
     {
@@ -684,38 +777,190 @@ fn make_shortcut(link: &PathBuf, target: &PathBuf) -> Result<(), String> {
     Ok(())
 }
 
-/// Limpa autostart legado e apontando para pasta temporária ou
-/// de download, mantendo só o da instalação atual.
-fn clean_autostart(keep_folder: &str) {
+fn run_key(hive_name: &str) -> String {
+    format!("{hive_name}\\Software\\Microsoft\\Windows\\CurrentVersion\\Run")
+}
+
+fn startup_approved_key(hive_name: &str) -> String {
+    format!(
+        "{hive_name}\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+    )
+}
+
+/// Valores de uma chave lidos do `reg query`: nome, tipo e
+/// valor. Linha de valor é indentada; a do caminho da chave
+/// não. Valor pode ter espaços, nome e tipo não.
+fn parse_reg_values(text: &str) -> Vec<(String, String, String)> {
+    let mut values = Vec::new();
+    for line in text.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let mut parts = trimmed.split_whitespace();
+        if let (Some(name), Some(kind)) = (parts.next(), parts.next()) {
+            if kind.starts_with("REG_") {
+                let after_name = trimmed[name.len()..].trim_start();
+                let value = after_name[kind.len()..].trim().to_string();
+                values.push((name.to_string(), kind.to_string(), value));
+            }
+        }
+    }
+    values
+}
+
+fn reg_query_values(key: &str) -> Option<Vec<(String, String, String)>> {
+    let out = run_hidden("reg", &["query", key])?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_reg_values(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn reg_value(key: &str, name: &str) -> Option<(String, String)> {
+    let out = run_hidden("reg", &["query", key, "/v", name])?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_reg_values(&String::from_utf8_lossy(&out.stdout))
+        .into_iter()
+        .find(|(n, _, _)| n == name)
+        .map(|(_, kind, value)| (kind, value))
+}
+
+/// Instantâneo de uma chave para restaurar se a instalação
+/// falhar no meio. None é chave inexistente.
+fn snapshot_key(key: &str) -> Option<Vec<(String, String, String)>> {
+    reg_query_values(key)
+}
+
+fn restore_key(key: &str, snapshot: &Option<Vec<(String, String, String)>>) -> Vec<String> {
+    let mut errors = Vec::new();
+    let _ = run_hidden("reg", &["delete", key, "/f"]);
+    if let Some(values) = snapshot {
+        for (name, kind, value) in values {
+            if !reg_ok(&["add", key, "/v", name, "/t", kind, "/d", value, "/f"]) {
+                errors.push(format!("restaurar {name} em {key}"));
+            }
+        }
+    }
+    errors
+}
+
+/// Remove só a entrada do Toma, pelo nome exato, do Run e do
+/// estado StartupApproved nos dois escopos. Entrada de outro
+/// programa nunca é tocada.
+fn remove_autostart() {
     for hive_name in ["HKCU", "HKLM"] {
-        let run = format!("{hive_name}\\Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-        if let Some(out) = run_hidden("reg", &["query", &run]) {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                let low = line.to_lowercase();
-                let is_toma = low.contains("toma") || low.contains("mousefree");
-                let legacy = low.contains("\\temp\\")
-                    || low.contains("downloads")
-                    || low.contains("mousefree");
-                if is_toma && legacy && !low.contains(&keep_folder.to_lowercase()) {
-                    if let Some(name) = line.split_whitespace().next() {
-                        let _ = run_hidden("reg", &["delete", &run, "/v", name, "/f"]);
-                    }
-                }
+        let _ = run_hidden("reg", &["delete", &run_key(hive_name), "/v", "Toma", "/f"]);
+        let _ = run_hidden(
+            "reg",
+            &[
+                "delete",
+                &startup_approved_key(hive_name),
+                "/v",
+                "Toma",
+                "/f",
+            ],
+        );
+    }
+}
+
+type AutostartSnapshot = Vec<(String, Option<(String, String)>)>;
+
+fn snapshot_autostart() -> AutostartSnapshot {
+    let mut snapshot = Vec::new();
+    for hive_name in ["HKCU", "HKLM"] {
+        for key in [run_key(hive_name), startup_approved_key(hive_name)] {
+            let value = reg_value(&key, "Toma");
+            snapshot.push((key, value));
+        }
+    }
+    snapshot
+}
+
+fn restore_autostart(snapshot: &AutostartSnapshot) {
+    for (key, value) in snapshot {
+        match value {
+            Some((kind, data)) => {
+                let _ = reg_ok(&["add", key, "/v", "Toma", "/t", kind, "/d", data, "/f"]);
+            }
+            None => {
+                let _ = run_hidden("reg", &["delete", key, "/v", "Toma", "/f"]);
             }
         }
     }
 }
 
-fn remove_scope_install(scope: InstallScope) -> Result<(), String> {
-    let folder = PathBuf::from(folder_for(scope));
+/// Autostart do Toma depois de instalar: entrada apontando
+/// para pasta temporária ou de download sai; entrada apontando
+/// para Toma.exe de outra pasta (escopo anterior) é reapontada
+/// para a instalação atual, preservando a escolha de abrir com
+/// o Windows e o estado desativado do Gerenciador de Tarefas.
+/// Só o nome exato Toma é olhado.
+fn clean_autostart(keep_folder: &str) {
+    let keep = keep_folder.to_lowercase();
+    for hive_name in ["HKCU", "HKLM"] {
+        let run = run_key(hive_name);
+        let Some((_, value)) = reg_value(&run, "Toma") else {
+            continue;
+        };
+        let low = value.to_lowercase();
+        if !low.contains("toma.exe") {
+            continue;
+        }
+        if low.contains("\\temp\\") || low.contains("downloads") {
+            let _ = run_hidden("reg", &["delete", &run, "/v", "Toma", "/f"]);
+            let _ = run_hidden(
+                "reg",
+                &[
+                    "delete",
+                    &startup_approved_key(hive_name),
+                    "/v",
+                    "Toma",
+                    "/f",
+                ],
+            );
+        } else if !low.contains(&keep) {
+            let target = format!("\"{keep_folder}\\Toma.exe\"");
+            let _ = reg_ok(&[
+                "add", &run, "/v", "Toma", "/t", "REG_SZ", "/d", &target, "/f",
+            ]);
+        }
+    }
+}
+
+fn remove_shortcuts(scope: InstallScope) {
     let (desktop, start) = shortcut_paths(scope);
     let _ = std::fs::remove_file(&desktop);
     let _ = std::fs::remove_file(&start);
-    let _ = run_hidden("reg", &["delete", &uninstall_key(scope), "/f"]);
+}
+
+/// Apaga a chave de desinstalação e confere que sumiu.
+fn delete_uninstall_key(scope: InstallScope) -> bool {
+    let key = uninstall_key(scope);
+    let _ = run_hidden("reg", &["delete", &key, "/f"]);
+    reg_query_values(&key).is_none()
+}
+
+/// Remove uma instalação inteira de um escopo. A pasta sai
+/// primeiro: se ela não sair, o registro continua apontando
+/// para programa existente, nunca para metade removida.
+fn remove_scope_install(scope: InstallScope) -> Result<(), String> {
+    let folder = PathBuf::from(folder_for(scope));
     if folder.exists() {
         std::fs::remove_dir_all(&folder)
             .map_err(|e| format!("remover {}: {e}", folder.display()))?;
+    }
+    remove_shortcuts(scope);
+    // Autostart não é tocado aqui: quem chama ajusta a entrada
+    // para a instalação nova logo depois, sem apagar a
+    // preferência de abrir com o Windows.
+    if !delete_uninstall_key(scope) {
+        return Err(format!(
+            "remover o registro de desinstalação de {} falhou",
+            folder.display()
+        ));
     }
     Ok(())
 }
@@ -742,6 +987,388 @@ impl Read for CountingReader<'_> {
     }
 }
 
+/// Escritor que soma tamanho e SHA-256 do que passa, para
+/// conferir o arquivo preparado contra a carga sem guardar a
+/// carga inteira em memória.
+struct HashWriter {
+    file: std::fs::File,
+    hasher: sha2::Sha256,
+    written: u64,
+}
+
+impl Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        let n = self.file.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+fn sha256_hex(digest: &[u8]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn sha256_of_file(path: &PathBuf) -> Result<(u64, String), String> {
+    use sha2::Digest;
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("abrir {}: {e}", path.display()))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file
+            .read(&mut buffer)
+            .map_err(|e| format!("ler {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+        total += n as u64;
+    }
+    Ok((total, sha256_hex(&hasher.finalize())))
+}
+
+struct StagedFile {
+    name: String,
+    size: u64,
+    sha256: String,
+}
+
+/// Confere o arquivo preparado relendo do disco: tamanho e
+/// hash têm que ser os da carga que foi escrita.
+fn verify_staged(staging: &PathBuf, staged: &StagedFile) -> Result<(), String> {
+    let (size, hash) = sha256_of_file(&staging.join(&staged.name))?;
+    if size != staged.size || hash != staged.sha256 {
+        return Err(format!(
+            "o arquivo preparado {} não confere com a carga",
+            staged.name
+        ));
+    }
+    Ok(())
+}
+
+fn write_staged(
+    staging: &PathBuf,
+    name: &str,
+    source: &mut dyn Read,
+) -> Result<StagedFile, String> {
+    use sha2::Digest;
+    let path = staging.join(name);
+    let file = std::fs::File::create(&path).map_err(|e| format!("criar {name}: {e}"))?;
+    let mut writer = HashWriter {
+        file,
+        hasher: sha2::Sha256::new(),
+        written: 0,
+    };
+    std::io::copy(source, &mut writer).map_err(|e| format!("copiar {name}: {e}"))?;
+    writer.flush().ok();
+    let HashWriter {
+        file,
+        hasher,
+        written,
+    } = writer;
+    drop(file);
+    let staged = StagedFile {
+        name: name.to_string(),
+        size: written,
+        sha256: sha256_hex(&hasher.finalize()),
+    };
+    verify_staged(staging, &staged)?;
+    Ok(staged)
+}
+
+struct StagedInstall {
+    files: Vec<StagedFile>,
+    payload_bytes: u64,
+    toma_sha256: String,
+    installed_at_unix: u64,
+}
+
+/// Prepara todos os arquivos novos na pasta de staging ao lado
+/// do destino e confere cada um contra a carga, sem tocar na
+/// instalação atual. Inclui desinstalador e o marcador de
+/// instalação que o app lê na abertura seguinte.
+fn stage_install(
+    staging: &PathBuf,
+    scope: InstallScope,
+    lang: Lang,
+    progress: &Arc<Mutex<Progress>>,
+) -> Result<StagedInstall, String> {
+    let _ = std::fs::remove_dir_all(staging);
+    std::fs::create_dir_all(staging).map_err(|e| format!("criar a pasta de preparo: {e}"))?;
+    let here = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_default();
+    let total_compressed: u64 = PAYLOAD.iter().map(|(_, data)| data.len() as u64).sum();
+    let mut done_compressed: u64 = 0;
+    let mut payload_bytes: u64 = 0;
+    let mut files = Vec::new();
+    for (name, data) in PAYLOAD {
+        let label = format!("{} {name}", tr(lang, "Copiando"));
+        if !data.is_empty() {
+            let base = 0.08 + 0.62 * (done_compressed as f32 / total_compressed.max(1) as f32);
+            let span = 0.62 * (data.len() as f32 / total_compressed.max(1) as f32);
+            let reader = CountingReader {
+                inner: data,
+                read: 0,
+                total: data.len() as u64,
+                base,
+                span,
+                label,
+                progress: Arc::clone(progress),
+            };
+            let mut decoder = flate2::read::GzDecoder::new(reader);
+            let staged = write_staged(staging, name, &mut decoder)?;
+            payload_bytes += staged.size;
+            files.push(staged);
+            done_compressed += data.len() as u64;
+        } else {
+            // Sem carga embutida: arquivos ao lado do instalador.
+            let source_path = here.join(name);
+            if source_path.exists() {
+                set_progress(progress, 0.4, label);
+                let mut source = std::fs::File::open(&source_path)
+                    .map_err(|e| format!("abrir {name} ao lado do instalador: {e}"))?;
+                let staged = write_staged(staging, name, &mut source)?;
+                payload_bytes += staged.size;
+                files.push(staged);
+            } else if *name == "Toma.exe" || *name == "ffmpeg.exe" {
+                return Err(tr(
+                    lang,
+                    "O Toma.exe não está embutido nem ao lado do instalador. Baixe o instalador completo e tente de novo.",
+                )
+                .to_string());
+            }
+        }
+    }
+    // Desinstalador próprio, cópia deste instalador, também
+    // preparado e conferido antes da troca.
+    set_progress(progress, 0.74, tr(lang, "Preparando").to_string());
+    let exe = std::env::current_exe().map_err(|e| format!("localizar o instalador: {e}"))?;
+    let mut source = std::fs::File::open(&exe).map_err(|e| format!("abrir o instalador: {e}"))?;
+    files.push(write_staged(
+        staging,
+        "Toma-Desinstalador.exe",
+        &mut source,
+    )?);
+    let toma_sha256 = files
+        .iter()
+        .find(|f| f.name == "Toma.exe")
+        .map(|f| f.sha256.clone())
+        .ok_or("a carga não tem Toma.exe")?;
+    let installed_at_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let marker = format!(
+        "version={}\ninstalled_at_unix={}\nscope={}\ntoma_exe_sha256={}\nverified=byte-a-byte+registry-readback\n",
+        toma_core::VERSION,
+        installed_at_unix,
+        scope_name(scope),
+        toma_sha256
+    );
+    let mut marker_source = marker.as_bytes();
+    files.push(write_staged(
+        staging,
+        "toma-instalado.txt",
+        &mut marker_source,
+    )?);
+    Ok(StagedInstall {
+        files,
+        payload_bytes,
+        toma_sha256,
+        installed_at_unix,
+    })
+}
+
+/// Troca os arquivos preparados pelos do destino, guardando
+/// cada antigo na pasta de reserva. Falha no meio restaura os
+/// antigos e apaga os novos já trocados. Retorna a lista de
+/// erros da restauração, vazia quando ela foi completa; nesse
+/// caso a reserva fica no lugar para recuperação manual.
+fn commit_files(
+    staging: &PathBuf,
+    dest: &PathBuf,
+    backup: &PathBuf,
+    files: &[StagedFile],
+) -> Result<(), String> {
+    std::fs::create_dir_all(dest).map_err(|e| format!("criar a pasta: {e}"))?;
+    std::fs::create_dir_all(backup).map_err(|e| format!("criar a pasta de reserva: {e}"))?;
+    let mut committed: Vec<&str> = Vec::new();
+    let mut backed_up: Vec<&str> = Vec::new();
+    for file in files {
+        let target = dest.join(&file.name);
+        let swap = (|| -> Result<(), String> {
+            if target.exists() {
+                std::fs::rename(&target, backup.join(&file.name))
+                    .map_err(|e| format!("guardar o {} antigo: {e}", file.name))?;
+                backed_up.push(&file.name);
+            }
+            std::fs::rename(staging.join(&file.name), &target)
+                .map_err(|e| format!("trocar {} pelo novo: {e}", file.name))?;
+            committed.push(&file.name);
+            Ok(())
+        })();
+        if let Err(e) = swap {
+            let errors = rollback_files(dest, backup, &committed, &backed_up);
+            return Err(with_rollback_note(e, backup, &errors));
+        }
+    }
+    Ok(())
+}
+
+fn rollback_files(
+    dest: &PathBuf,
+    backup: &PathBuf,
+    committed: &[&str],
+    backed_up: &[&str],
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    for name in committed.iter().rev() {
+        if let Err(e) = std::fs::remove_file(dest.join(name)) {
+            errors.push(format!("remover o {name} novo: {e}"));
+        }
+    }
+    for name in backed_up.iter().rev() {
+        if let Err(e) = std::fs::rename(backup.join(name), dest.join(name)) {
+            errors.push(format!("restaurar o {name} antigo: {e}"));
+        }
+    }
+    errors
+}
+
+fn with_rollback_note(error: String, backup: &PathBuf, rollback_errors: &[String]) -> String {
+    if rollback_errors.is_empty() {
+        format!("{error}. A instalação anterior foi restaurada.")
+    } else {
+        format!(
+            "{error}. A restauração falhou em: {}. Os arquivos antigos estão em {}.",
+            rollback_errors.join("; "),
+            backup.display()
+        )
+    }
+}
+
+/// Atalhos guardados na reserva antes de sobrescrever, para
+/// restaurar se algo depois falhar.
+struct ShortcutBackup {
+    desktop: Option<PathBuf>,
+    start_menu: Option<PathBuf>,
+}
+
+fn backup_shortcuts(scope: InstallScope, backup: &PathBuf) -> ShortcutBackup {
+    let (desktop, start) = shortcut_paths(scope);
+    let _ = std::fs::create_dir_all(backup);
+    let copy = |link: &PathBuf, name: &str| -> Option<PathBuf> {
+        if link.exists() {
+            let saved = backup.join(name);
+            if std::fs::copy(link, &saved).is_ok() {
+                return Some(saved);
+            }
+        }
+        None
+    };
+    ShortcutBackup {
+        desktop: copy(&desktop, "atalho-area-de-trabalho.lnk"),
+        start_menu: copy(&start, "atalho-menu-iniciar.lnk"),
+    }
+}
+
+fn restore_shortcuts(scope: InstallScope, saved: &ShortcutBackup) {
+    let (desktop, start) = shortcut_paths(scope);
+    for (link, copy) in [(&desktop, &saved.desktop), (&start, &saved.start_menu)] {
+        match copy {
+            Some(saved) => {
+                let _ = std::fs::copy(saved, link);
+            }
+            None => {
+                let _ = std::fs::remove_file(link);
+            }
+        }
+    }
+}
+
+/// Instalação do outro escopo posta de lado durante a troca:
+/// a pasta é renomeada para a reserva e só sai de verdade
+/// depois do sucesso; falha renomeia de volta, com atalhos e
+/// registro intactos.
+enum OtherInstall {
+    None,
+    Aside {
+        scope: InstallScope,
+        aside: PathBuf,
+    },
+    /// Não deu para pôr de lado (outro volume ou sem
+    /// permissão): remove depois do sucesso, com aviso se
+    /// não sair.
+    Pending(InstallScope),
+}
+
+fn other_aside(scope: InstallScope, backup: &PathBuf) -> OtherInstall {
+    let other = other_scope(scope);
+    let folder = PathBuf::from(folder_for(other));
+    if !folder.join("Toma.exe").exists() {
+        return OtherInstall::None;
+    }
+    let _ = std::fs::create_dir_all(backup);
+    let aside = backup.join("outro-escopo");
+    let _ = std::fs::remove_dir_all(&aside);
+    if std::fs::rename(&folder, &aside).is_ok() {
+        OtherInstall::Aside {
+            scope: other,
+            aside,
+        }
+    } else {
+        OtherInstall::Pending(other)
+    }
+}
+
+fn restore_other(other: &OtherInstall) -> Vec<String> {
+    match other {
+        OtherInstall::Aside { scope, aside } => {
+            let folder = PathBuf::from(folder_for(*scope));
+            if aside.exists() && !folder.exists() {
+                if let Err(e) = std::fs::rename(aside, &folder) {
+                    return vec![format!(
+                        "restaurar a instalação anterior em {}: {e}",
+                        folder.display()
+                    )];
+                }
+            }
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Depois do sucesso: a instalação do outro escopo sai. Se o
+/// registro dela não sair, a pasta volta ao lugar para o
+/// registro não apontar para o vazio, e o aviso vai na
+/// conclusão. Retorna true quando sobrou instalação anterior.
+fn finish_other(other: &OtherInstall) -> bool {
+    match other {
+        OtherInstall::None => false,
+        OtherInstall::Pending(scope) => remove_scope_install(*scope).is_err(),
+        OtherInstall::Aside { scope, aside } => {
+            if delete_uninstall_key(*scope) {
+                remove_shortcuts(*scope);
+                let _ = std::fs::remove_dir_all(aside);
+                false
+            } else {
+                restore_other(other);
+                true
+            }
+        }
+    }
+}
+
 fn do_install(
     scope: InstallScope,
     desktop: bool,
@@ -760,105 +1387,102 @@ fn do_install(
     }
     set_progress(progress, 0.02, tr(lang, "Preparando").to_string());
     let dest = PathBuf::from(folder_for(scope));
-    // Sem duplicar: instalação no outro escopo sai antes, ou a
-    // instalação para com motivo se não der para remover.
-    let other = other_scope(scope);
-    let other_folder = PathBuf::from(folder_for(other));
-    if other_folder.join("Toma.exe").exists() {
-        set_progress(
-            progress,
-            0.05,
-            tr(lang, "Removendo a instalação anterior").to_string(),
-        );
-        remove_scope_install(other)?;
-    }
-    std::fs::create_dir_all(&dest).map_err(|e| format!("criar a pasta: {e}"))?;
-    let here = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_default();
-    let total_compressed: u64 = PAYLOAD.iter().map(|(_, data)| data.len() as u64).sum();
-    let mut done_compressed: u64 = 0;
-    let mut installed_bytes: u64 = 0;
-    for (name, data) in PAYLOAD {
-        let label = format!("{} {name}", tr(lang, "Copiando"));
-        let target = dest.join(name);
-        if !data.is_empty() {
-            let base = 0.08 + 0.72 * (done_compressed as f32 / total_compressed.max(1) as f32);
-            let span = 0.72 * (data.len() as f32 / total_compressed.max(1) as f32);
-            let reader = CountingReader {
-                inner: data,
-                read: 0,
-                total: data.len() as u64,
-                base,
-                span,
-                label,
-                progress: Arc::clone(progress),
-            };
-            let mut decoder = flate2::read::GzDecoder::new(reader);
-            // Escreve ao lado e so troca no fim: falha no meio
-            // nao deixa arquivo pela metade nem mistura versoes.
-            let tmp = dest.join(format!("{name}.novo"));
-            let mut file = std::fs::File::create(&tmp).map_err(|e| format!("criar {name}: {e}"))?;
-            let written = std::io::copy(&mut decoder, &mut file)
-                .map_err(|e| format!("copiar {name}: {e}"))?;
-            file.flush().ok();
-            drop(file);
-            std::fs::rename(&tmp, &target).map_err(|e| format!("trocar {name} pelo novo: {e}"))?;
-            installed_bytes += written;
-            done_compressed += data.len() as u64;
+    let parent = dest
+        .parent()
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| dest.clone());
+    std::fs::create_dir_all(&parent).map_err(|e| format!("criar a pasta: {e}"))?;
+    let pid = std::process::id();
+    let staging = parent.join(format!(".Toma-staging-{pid}"));
+    let backup = parent.join(format!(".Toma-backup-{pid}"));
+    let dest_existed = dest.exists();
+    // 1. Preparar e conferir tudo ao lado do destino. Falha
+    // aqui não tocou na instalação atual.
+    let staged = match stage_install(&staging, scope, lang, progress) {
+        Ok(staged) => staged,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    };
+    // 2. Instalação do outro escopo posta de lado, atalhos e
+    // registro fotografados, e só então a troca com reserva.
+    set_progress(
+        progress,
+        0.78,
+        tr(lang, "Removendo a instalação anterior").to_string(),
+    );
+    let _ = std::fs::remove_dir_all(&backup);
+    let other = other_aside(scope, &backup);
+    let key = uninstall_key(scope);
+    let registry_before = snapshot_key(&key);
+    let shortcuts_before = backup_shortcuts(scope, &backup);
+    let names: Vec<&str> = staged.files.iter().map(|f| f.name.as_str()).collect();
+    let backed_up: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| dest.join(name).exists())
+        .collect();
+    // Desfaz troca, atalhos, registro e outro escopo. Reserva
+    // só é apagada quando a restauração foi completa.
+    let rollback = |error: String, registry_touched: bool| -> String {
+        let mut errors = rollback_files(&dest, &backup, &names, &backed_up);
+        restore_shortcuts(scope, &shortcuts_before);
+        if registry_touched {
+            errors.extend(restore_key(&key, &registry_before));
+        }
+        errors.extend(restore_other(&other));
+        let _ = std::fs::remove_dir_all(&staging);
+        if errors.is_empty() {
+            let _ = std::fs::remove_dir_all(&backup);
+            if !dest_existed {
+                let _ = std::fs::remove_dir(&dest);
+            }
+            format!("{error}. A instalação anterior foi restaurada.")
         } else {
-            // Sem carga embutida: arquivos ao lado do instalador.
-            let source = here.join(name);
-            if source.exists() {
-                set_progress(progress, 0.4, label);
-                let tmp = dest.join(format!("{name}.novo"));
-                installed_bytes +=
-                    std::fs::copy(&source, &tmp).map_err(|e| format!("copiar {name}: {e}"))?;
-                std::fs::rename(&tmp, &target)
-                    .map_err(|e| format!("trocar {name} pelo novo: {e}"))?;
-            } else if *name == "Toma.exe" || *name == "ffmpeg.exe" {
-                return Err(tr(
-                    lang,
-                    "O Toma.exe não está embutido nem ao lado do instalador. Baixe o instalador completo e tente de novo.",
-                )
-                .to_string());
+            format!(
+                "{error}. A restauração falhou em: {}. Os arquivos antigos estão em {}.",
+                errors.join("; "),
+                backup.display()
+            )
+        }
+    };
+    set_progress(progress, 0.82, tr(lang, "Instalando").to_string());
+    if let Err(e) = commit_files(&staging, &dest, &backup, &staged.files) {
+        // commit_files já restaurou os arquivos que trocou.
+        restore_shortcuts(scope, &shortcuts_before);
+        let mut errors = restore_other(&other);
+        let _ = std::fs::remove_dir_all(&staging);
+        if errors.is_empty() && !e.contains("restauração falhou") {
+            let _ = std::fs::remove_dir_all(&backup);
+            if !dest_existed {
+                let _ = std::fs::remove_dir(&dest);
+            }
+            return Err(e);
+        }
+        errors.push(e);
+        return Err(errors.join(". "));
+    }
+    // 3. Atalhos escolhidos. Desmarcar só apaga depois do
+    // sucesso, para a restauração não precisar recriar nada.
+    set_progress(progress, 0.88, tr(lang, "Criando atalhos").to_string());
+    let target = dest.join("Toma.exe");
+    let uninstaller = dest.join("Toma-Desinstalador.exe");
+    let (desktop_link, start_link) = shortcut_paths(scope);
+    for (wanted, link) in [(desktop, &desktop_link), (start_menu, &start_link)] {
+        if wanted {
+            if let Err(e) = make_shortcut(link, &target) {
+                return Err(rollback(e, false));
             }
         }
     }
-    // Desinstalador próprio na pasta, cópia deste instalador.
-    let uninstaller = dest.join("Toma-Desinstalador.exe");
-    if let Ok(exe) = std::env::current_exe() {
-        if exe != uninstaller {
-            let tmp = dest.join("Toma-Desinstalador.exe.novo");
-            std::fs::copy(&exe, &tmp).map_err(|e| format!("copiar o desinstalador: {e}"))?;
-            std::fs::rename(&tmp, &uninstaller)
-                .map_err(|e| format!("trocar o desinstalador pelo novo: {e}"))?;
-        }
-    }
-    set_progress(progress, 0.85, tr(lang, "Criando atalhos").to_string());
-    let target = dest.join("Toma.exe");
-    let (desktop_link, start_link) = shortcut_paths(scope);
-    if desktop {
-        make_shortcut(&desktop_link, &target)?;
-    } else {
-        let _ = std::fs::remove_file(&desktop_link);
-    }
-    if start_menu {
-        make_shortcut(&start_link, &target)?;
-    } else {
-        let _ = std::fs::remove_file(&start_link);
-    }
+    // 4. Registro de desinstalação, com versão, instante e hash
+    // do marcador também gravados nele para o app conferir.
     set_progress(
         progress,
         0.93,
         tr(lang, "Registrando o desinstalador").to_string(),
     );
-    let scope_arg = match scope {
-        InstallScope::CurrentUser => "--scope=user",
-        InstallScope::AllUsers => "--scope=all",
-    };
-    let key = uninstall_key(scope);
     let values: Vec<(&str, String)> = vec![
         ("DisplayName", "Toma".to_string()),
         ("DisplayVersion", toma_core::VERSION.to_string()),
@@ -866,16 +1490,23 @@ fn do_install(
         ("InstallLocation", dest.display().to_string()),
         (
             "UninstallString",
-            format!("\"{}\" --uninstall {scope_arg}", uninstaller.display()),
+            format!(
+                "\"{}\" --uninstall {}",
+                uninstaller.display(),
+                scope_arg(scope)
+            ),
         ),
         (
             "QuietUninstallString",
             format!(
-                "\"{}\" --uninstall --quiet {scope_arg}",
-                uninstaller.display()
+                "\"{}\" --uninstall --quiet {}",
+                uninstaller.display(),
+                scope_arg(scope)
             ),
         ),
-        ("EstimatedSize", (installed_bytes / 1024).to_string()),
+        ("EstimatedSize", (staged.payload_bytes / 1024).to_string()),
+        ("TomaInstalledAt", staged.installed_at_unix.to_string()),
+        ("TomaExeSha256", staged.toma_sha256.clone()),
     ];
     for (name, value) in values {
         let kind = if name == "EstimatedSize" {
@@ -884,17 +1515,70 @@ fn do_install(
             "REG_SZ"
         };
         if !reg_ok(&["add", &key, "/v", name, "/t", kind, "/d", &value, "/f"]) {
-            return Err(format!("registrar {name} no desinstalador falhou"));
+            return Err(rollback(
+                format!("registrar {name} no desinstalador falhou"),
+                true,
+            ));
         }
     }
     for name in ["NoModify", "NoRepair"] {
         let _ = reg_ok(&["add", &key, "/v", name, "/t", "REG_DWORD", "/d", "1", "/f"]);
     }
-    clean_autostart(&dest.display().to_string());
-    // Conferencia final: o Toma.exe instalado tem que ser byte a
-    // byte o da carga deste instalador, com hash e versao
-    // mostrados na conclusao. Divergiu, a instalacao acusa.
+    // 5. Conferência final, ainda com a reserva no lugar: o
+    // Toma.exe instalado byte a byte igual ao da carga, o
+    // marcador lido de volta e o registro lido de volta.
+    // Divergiu, restaura a instalação anterior inteira.
     set_progress(progress, 0.97, tr(lang, "Preparando").to_string());
+    if let Err(e) = verify_install(&dest, &key, &staged, lang) {
+        return Err(rollback(e, true));
+    }
+    // 6. Sucesso: atalhos desmarcados saem, autostart é
+    // ajustado, o outro escopo sai e staging e reserva somem.
+    if !desktop {
+        let _ = std::fs::remove_file(&desktop_link);
+    }
+    if !start_menu {
+        let _ = std::fs::remove_file(&start_link);
+    }
+    let other_left = finish_other(&other);
+    clean_autostart(&dest.display().to_string());
+    remove_folder_later(&staging);
+    remove_folder_later(&backup);
+    set_progress(progress, 1.0, tr(lang, "Concluir").to_string());
+    let mut detail = format!(
+        "{}: {} · SHA-256 {}… · {}",
+        tr(lang, "Versão instalada e conferida"),
+        toma_core::VERSION,
+        &staged.toma_sha256[..16],
+        tr(
+            lang,
+            "Conferência final: executável byte a byte, registro lido de volta e marcador de instalação gravado"
+        )
+    );
+    if other_left {
+        detail.push_str(&format!(
+            " · {}",
+            tr(
+                lang,
+                "A instalação anterior no outro escopo não saiu; desinstale ela como administrador."
+            )
+        ));
+    }
+    Ok(detail)
+}
+
+/// Conferência final da instalação: executável byte a byte
+/// contra a carga, marcador e registro lidos de volta.
+fn verify_install(
+    dest: &PathBuf,
+    key: &str,
+    staged: &StagedInstall,
+    lang: Lang,
+) -> Result<(), String> {
+    let here = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_default();
     let expected: Vec<u8> = match PAYLOAD.iter().find(|(name, _)| *name == "Toma.exe") {
         Some((_, data)) if !data.is_empty() => {
             let mut decoder = flate2::read::GzDecoder::new(*data);
@@ -907,6 +1591,7 @@ fn do_install(
         _ => std::fs::read(here.join("Toma.exe"))
             .map_err(|e| format!("ler o Toma.exe ao lado: {e}"))?,
     };
+    let target = dest.join("Toma.exe");
     let installed = std::fs::read(&target).map_err(|e| format!("ler o Toma.exe instalado: {e}"))?;
     if installed != expected {
         return Err(tr(
@@ -915,28 +1600,35 @@ fn do_install(
         )
         .to_string());
     }
-    use sha2::Digest;
-    let digest = sha2::Sha256::digest(&installed);
-    let hash: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    // Registro de desinstalacao lido de volta: versao e comando.
-    let registered = run_hidden("reg", &["query", &key])
+    let marker = std::fs::read_to_string(dest.join("toma-instalado.txt"))
+        .map_err(|e| format!("ler o marcador de instalação: {e}"))?;
+    if !marker.contains(&format!("version={}", toma_core::VERSION))
+        || !marker.contains(&format!("toma_exe_sha256={}", staged.toma_sha256))
+        || !marker.contains(&format!("installed_at_unix={}", staged.installed_at_unix))
+    {
+        return Err("o marcador de instalação não conferiu na leitura de volta".to_string());
+    }
+    let registered = run_hidden("reg", &["query", key])
         .map(|out| String::from_utf8_lossy(&out.stdout).to_string())
         .unwrap_or_default();
     if !registered.contains(toma_core::VERSION)
         || !registered.contains("--uninstall")
         || !registered.contains("Toma-Desinstalador.exe")
+        || !registered.contains(&staged.toma_sha256)
+        || !registered.contains(&staged.installed_at_unix.to_string())
     {
         return Err("registrar o desinstalador nao conferiu na leitura de volta".to_string());
     }
-    set_progress(progress, 1.0, tr(lang, "Concluir").to_string());
-    Ok(format!(
-        "{}: {} · SHA-256 {}…",
-        tr(lang, "Versão instalada e conferida"),
-        toma_core::VERSION,
-        &hash[..16]
-    ))
+    Ok(())
 }
 
+/// Desinstalação transacional: os arquivos saem para a reserva
+/// ao lado antes de qualquer registro ou atalho ser tocado.
+/// Falha no meio restaura arquivos, atalhos e autostart, e o
+/// registro continua apontando para o programa inteiro. O
+/// registro só é apagado pela limpeza final, depois que a
+/// pasta e a reserva sumiram de verdade; se a limpeza não
+/// conseguir, o registro fica e desinstalar de novo funciona.
 fn do_uninstall(
     scope: InstallScope,
     lang: Lang,
@@ -951,72 +1643,184 @@ fn do_uninstall(
     }
     set_progress(progress, 0.1, tr(lang, "Removendo arquivos").to_string());
     let dest = PathBuf::from(folder_for(scope));
-    let (desktop, start) = shortcut_paths(scope);
-    let _ = std::fs::remove_file(&desktop);
-    let _ = std::fs::remove_file(&start);
-    let _ = run_hidden("reg", &["delete", &uninstall_key(scope), "/f"]);
-    // Autostart apontando para esta pasta sai junto.
-    for hive_name in ["HKCU", "HKLM"] {
-        let run = format!("{hive_name}\\Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-        if let Some(out) = run_hidden("reg", &["query", &run, "/v", "Toma"]) {
-            let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
-            if text.contains(&dest.display().to_string().to_lowercase()) {
-                let _ = run_hidden("reg", &["delete", &run, "/v", "Toma", "/f"]);
+    let parent = dest
+        .parent()
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| dest.clone());
+    let backup = parent.join(format!(".Toma-backup-{}", std::process::id()));
+    // Reserva de desinstalação anterior que não terminou é
+    // arquivo do programa para sair junto, nunca dado do
+    // usuário: gravações e configurações ficam fora da pasta.
+    if let Ok(entries) = std::fs::read_dir(&parent) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with(".Toma-backup-") && entry.path() != backup {
+                let _ = std::fs::remove_dir_all(entry.path());
             }
         }
     }
-    set_progress(progress, 0.5, tr(lang, "Removendo arquivos").to_string());
+    let _ = std::fs::remove_dir_all(&backup);
+    std::fs::create_dir_all(&backup).map_err(|e| format!("criar a pasta de reserva: {e}"))?;
+    // 1. Mover tudo, menos o desinstalador em execução, para a
+    // reserva. Renomear é instantâneo e reversível.
+    let mut moved: Vec<String> = Vec::new();
     if dest.exists() {
-        if let Ok(entries) = std::fs::read_dir(&dest) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path
-                    .file_name()
-                    .map(|n| n == "Toma-Desinstalador.exe")
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                if path.is_dir() {
-                    let _ = std::fs::remove_dir_all(&path);
-                } else {
-                    let _ = std::fs::remove_file(&path);
-                }
+        let entries =
+            std::fs::read_dir(&dest).map_err(|e| format!("ler {}: {e}", dest.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("ler {}: {e}", dest.display()))?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == "Toma-Desinstalador.exe" {
+                continue;
             }
+            if let Err(e) = std::fs::rename(entry.path(), backup.join(&name)) {
+                let errors = restore_moved(&dest, &backup, &moved);
+                let _ = std::fs::remove_dir_all(&backup);
+                return Err(with_rollback_note(
+                    format!("remover {name}: {e}"),
+                    &backup,
+                    &errors,
+                ));
+            }
+            moved.push(name);
         }
     }
-    // O desinstalador não apaga a si mesmo rodando: cópia
-    // temporária termina o serviço depois que esta janela fechar.
-    if let Ok(exe) = std::env::current_exe() {
-        let temp =
-            std::env::temp_dir().join(format!("Toma-desinstalar-{}.exe", std::process::id()));
-        if std::fs::copy(&exe, &temp).is_ok() {
-            let mut cmd = std::process::Command::new(&temp);
-            no_window(&mut cmd);
-            cmd.arg("--cleanup").arg(&dest).arg(match scope {
-                InstallScope::CurrentUser => "user",
-                InstallScope::AllUsers => "all",
-            });
-            let _ = cmd.spawn();
-        }
+    let restore_all =
+        |error: String, shortcuts: &ShortcutBackup, autostart: &AutostartSnapshot| -> String {
+            restore_shortcuts(scope, shortcuts);
+            restore_autostart(autostart);
+            let errors = restore_moved(&dest, &backup, &moved);
+            if errors.is_empty() {
+                let _ = std::fs::remove_dir_all(&backup);
+                format!("{error}. A instalação foi restaurada.")
+            } else {
+                format!(
+                    "{error}. A restauração falhou em: {}. Os arquivos estão em {}.",
+                    errors.join("; "),
+                    backup.display()
+                )
+            }
+        };
+    // 2. Cópia temporária da limpeza pronta antes de tocar em
+    // atalho, autostart ou registro.
+    set_progress(progress, 0.5, tr(lang, "Removendo arquivos").to_string());
+    let exe = std::env::current_exe().map_err(|e| format!("localizar o desinstalador: {e}"))?;
+    let temp = std::env::temp_dir().join(format!("Toma-desinstalar-{}.exe", std::process::id()));
+    let shortcuts_before = backup_shortcuts(scope, &backup);
+    let autostart_before = snapshot_autostart();
+    if let Err(e) = std::fs::copy(&exe, &temp) {
+        return Err(restore_all(
+            format!("preparar a limpeza final: {e}"),
+            &shortcuts_before,
+            &autostart_before,
+        ));
+    }
+    // 3. Atalhos e autostart saem, fotografados para restaurar
+    // se a limpeza não começar.
+    remove_shortcuts(scope);
+    remove_autostart();
+    // 4. Limpeza final fora da pasta: apaga reserva, pasta com
+    // o desinstalador e só então o registro.
+    let mut cmd = std::process::Command::new(&temp);
+    no_window(&mut cmd);
+    cmd.arg("--cleanup")
+        .arg(&dest)
+        .arg(scope_name(scope))
+        .arg(&backup);
+    if let Err(e) = cmd.spawn() {
+        let _ = std::fs::remove_file(&temp);
+        return Err(restore_all(
+            format!("começar a limpeza final: {e}"),
+            &shortcuts_before,
+            &autostart_before,
+        ));
     }
     set_progress(progress, 1.0, tr(lang, "Concluir").to_string());
     Ok(())
 }
 
-/// Limpeza final fora da pasta instalada, sem janela.
-fn do_cleanup(dest: &PathBuf, scope: InstallScope) {
+fn restore_moved(dest: &PathBuf, backup: &PathBuf, moved: &[String]) -> Vec<String> {
+    let mut errors = Vec::new();
+    let _ = std::fs::create_dir_all(dest);
+    for name in moved.iter().rev() {
+        if let Err(e) = std::fs::rename(backup.join(name), dest.join(name)) {
+            errors.push(format!("restaurar {name}: {e}"));
+        }
+    }
+    errors
+}
+
+/// Limpeza final fora da pasta instalada, sem janela. Apaga a
+/// reserva e a pasta; o registro de desinstalação só sai
+/// depois que as duas sumiram, para nunca apontar para
+/// programa removido pela metade. Se a pasta não sair, o
+/// registro fica e a desinstalação pode ser repetida.
+fn do_cleanup(dest: &PathBuf, scope: InstallScope, backup: Option<&PathBuf>) {
     std::thread::sleep(Duration::from_millis(900));
+    let mut backup_gone = true;
+    if let Some(backup) = backup {
+        backup_gone = !backup.exists();
+        for _ in 0..40 {
+            if backup_gone {
+                break;
+            }
+            backup_gone = std::fs::remove_dir_all(backup).is_ok() || !backup.exists();
+            if !backup_gone {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
+    let mut folder_gone = !dest.exists();
     for _ in 0..40 {
-        if !dest.exists() || std::fs::remove_dir_all(dest).is_ok() {
+        if folder_gone {
+            break;
+        }
+        folder_gone = std::fs::remove_dir_all(dest).is_ok() || !dest.exists();
+        if !folder_gone {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    remove_shortcuts(scope);
+    remove_autostart();
+    if folder_gone && backup_gone {
+        let _ = delete_uninstall_key(scope);
+    }
+}
+
+/// Apaga uma pasta de preparo ou reserva. Se algo dentro
+/// estiver em execução, como o desinstalador antigo de um
+/// reparo rodando dele mesmo, uma cópia temporária termina o
+/// serviço quando a janela fechar.
+fn remove_folder_later(folder: &PathBuf) {
+    if !folder.exists() || std::fs::remove_dir_all(folder).is_ok() {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let temp = std::env::temp_dir().join(format!(
+            "Toma-limpar-{}-{}.exe",
+            std::process::id(),
+            folder
+                .file_name()
+                .map(|n| n.to_string_lossy().replace('.', ""))
+                .unwrap_or_default()
+        ));
+        if std::fs::copy(&exe, &temp).is_ok() {
+            let mut cmd = std::process::Command::new(&temp);
+            no_window(&mut cmd);
+            cmd.arg("--cleanup-folder").arg(folder);
+            let _ = cmd.spawn();
+        }
+    }
+}
+
+fn do_cleanup_folder(folder: &PathBuf) {
+    std::thread::sleep(Duration::from_millis(900));
+    for _ in 0..240 {
+        if !folder.exists() || std::fs::remove_dir_all(folder).is_ok() {
             break;
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    let (desktop, start) = shortcut_paths(scope);
-    let _ = std::fs::remove_file(&desktop);
-    let _ = std::fs::remove_file(&start);
-    let _ = run_hidden("reg", &["delete", &uninstall_key(scope), "/f"]);
 }
 
 // ---------- Interface, idêntica à prévia aprovada ----------
@@ -1696,8 +2500,12 @@ impl Render for Installer {
 
 fn main() {
     let args = parse_args();
-    if let Some((dest, scope)) = &args.cleanup {
-        do_cleanup(dest, *scope);
+    if let Some(folder) = &args.cleanup_folder {
+        do_cleanup_folder(folder);
+        return;
+    }
+    if let Some((dest, scope, backup)) = &args.cleanup {
+        do_cleanup(dest, *scope, backup.as_ref());
         return;
     }
     if args.uninstall && args.quiet {
@@ -1712,11 +2520,26 @@ fn main() {
             .scope
             .or_else(detect_installed_scope)
             .unwrap_or(InstallScope::CurrentUser);
+        let lang = args.lang.unwrap_or_else(system_lang);
+        // Todos os usuários sem elevação: relança elevado uma
+        // única vez com os mesmos argumentos. Permissão
+        // recusada sai com código de erro, nunca fingindo
+        // sucesso.
+        if scope == InstallScope::AllUsers && !is_elevated() {
+            let relaunched = !args.elevated
+                && relaunch_elevated(&[
+                    "--uninstall".to_string(),
+                    "--quiet".to_string(),
+                    "--scope=all".to_string(),
+                    "--elevated".to_string(),
+                    format!("--lang={}", lang_code(lang)),
+                ]);
+            std::process::exit(if relaunched { 0 } else { 1 });
+        }
         let _ = close_toma();
-        let _ = do_uninstall(scope, args.lang.unwrap_or_else(system_lang), &progress);
-        return;
+        let result = do_uninstall(scope, lang, &progress);
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
-    let _ = has_payload();
     #[cfg(windows)]
     std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1");
     Application::new().run(move |cx: &mut App| {

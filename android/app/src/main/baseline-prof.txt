@@ -1,0 +1,7 @@
+# Baseline Profile do companheiro: caminhos de abertura e da
+# tela principal, compilados na instalação.
+Lapp/toma/camera/MainActivity;
+Lapp/toma/camera/Protocol;
+Lapp/toma/camera/CameraLenses;
+Lapp/toma/camera/StreamService;
+Lapp/toma/camera/UpdateChecker;
